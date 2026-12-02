@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+i=0
+while [ ! -S /dev/log ]; do
+  i=$((i + 1))
+  if [ "$i" -gt 50 ]; then
+    exec sleep 1003
+  fi
+  sleep 0.1
+done
+python3 -c 'from cert_issuer.config import Settings; Settings.load()' || exec sleep 1003
+cd /app
+exec su-exec ity:ity /usr/bin/gunicorn \
+  -c /app/gunicorn.conf.py \
+  --control-socket=/run/gunicorn.ctl \
+  --bind 0.0.0.0:8080 \
+  --workers 2 \
+  --timeout 30 \
+  cert_issuer.wsgi:app

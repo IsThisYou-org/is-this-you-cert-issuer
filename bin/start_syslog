@@ -1,0 +1,16 @@
+#!/bin/sh
+# SYSLOG_SERVER sends to a remote host.
+# SYSLOG_STDOUT=Y writes to stdout.
+# Otherwise the log file is under /opt/data.
+if test "${SYSLOG_SERVER}"
+	then
+		exec /sbin/syslogd -n -R ${SYSLOG_SERVER}
+	fi
+
+if test "${SYSLOG_STDOUT}" = "Y"
+	then
+		exec /sbin/syslogd -n -O -
+	fi
+
+mkdir -p /opt/data/log
+exec /sbin/syslogd -n -O /opt/data/log/messages -s 10240 -b 5

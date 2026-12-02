@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stamp the image, then build it. build.txt is not committed.
+set -eu
+date +%Y%m%d.%H%M > build.txt
+docker image build -t "$(cat list)" .

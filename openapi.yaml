@@ -1,0 +1,255 @@
+openapi: 3.1.0
+
+info:
+  title: Is this you cert issuer
+  version: "1"
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Signs a small JSON document with a fresh P-256 key and publishes
+    that key in DNS.
+
+    The signature field `sig` is not part of the signed object.
+    The signed bytes are the other fields, canonicalised with JCS
+    (RFC 8785).
+
+    `sig` is standard base64 (RFC 4648 section 4, with `=` padding)
+    of the raw signature `r || s`. Each of `r` and `s` is 32 bytes,
+    big-endian. That is the JWS ES256 signature encoding (RFC 7518).
+    It is not DER. It is not base64url.
+
+    The public key is published as one TXT record with two
+    character-strings. The first is the JOSE name `ES256`. The second
+    is standard base64 of the SubjectPublicKeyInfo DER:
+
+        "ES256" "<base64 SubjectPublicKeyInfo DER>"
+
+    The name `ES256` lives in one code constant, `KEY_ALGORITHM`.
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Container HTTP port. TLS is ended by a shedder in front.
+
+paths:
+  /v1/certs:
+    post:
+      operationId: issueCert
+      summary: Sign a cert and publish its key
+      description: |
+        The issuer adds `pubkey`, `issuer`, `api`, `start`, `expiry`,
+        and `reqid`, then signs. Issuer options live in `is-this-you`.
+        That whole object is removed before signing. Every other
+        property is copied into the cert unchanged.
+
+        Publication is asynchronous. The response comes back when the
+        spool file is written. The TXT record appears a moment later.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CertRequest"
+            examples:
+              age:
+                summary: Age cert, default algorithm
+                value:
+                  "is-this-you":
+                    lifetime: 3600
+                  "cert:": ["age"]
+                  "permit:": ["*"]
+              namedAlg:
+                summary: Same, with alg set
+                value:
+                  "is-this-you":
+                    alg: ES256
+                    lifetime: 600
+                  "cert:": ["id"]
+                  "permit:": ["shop.example"]
+              challenge:
+                summary: A challenge
+                value:
+                  "req:": "reply-to-the-site"
+      responses:
+        "201":
+          description: Signed cert. The key is queued for DNS.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cert"
+        "400":
+          description: The request was refused.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                unsupportedAlg:
+                  summary: alg is not ES256
+                  value:
+                    error: unsupported_alg
+                    message: alg must be ES256
+                lifetime:
+                  summary: lifetime is too long
+                  value:
+                    error: bad_request
+                    message: lifetime must be from 1 to 604800 seconds
+        "413":
+          description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /health:
+    get:
+      operationId: health
+      summary: Process and DNS are up
+      responses:
+        "200":
+          description: Knot answered SOA for this server's zone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: Knot did not answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+components:
+  schemas:
+    IssuerOptions:
+      type: object
+      description: |
+        Options for this issuer. The whole object is removed before
+        signing. It is never a claim. New options are added here so
+        they cannot clash with the client's own properties.
+      properties:
+        alg:
+          type: string
+          description: |
+            Optional. Absent or `ES256` is accepted.
+            Any other value, including a different case, is rejected
+            with error `unsupported_alg`.
+          examples: ["ES256"]
+        lifetime:
+          type: integer
+          minimum: 1
+          description: |
+            Requested lifetime in whole seconds.
+            `expiry` becomes `start` plus this value.
+            If omitted, the issuer uses its default (86400 seconds).
+            Values above the configured maximum are rejected.
+          examples: [3600]
+      additionalProperties: false
+
+    CertRequest:
+      type: object
+      description: |
+        Claim fields are copied into the cert unchanged.
+
+        `cert:` lists the types the cert authorises.
+        `permit:` lists domains the cert may be submitted to.
+        If `permit:` is absent, verifiers treat it as issuer-only.
+        `permit:` of `["*"]` means it may be submitted anywhere.
+        That wide permit is for age and ID certs.
+        A challenge uses `req:`.
+
+        Issuer options are not claims. They go in `is-this-you`.
+        At least one claim field is required.
+      properties:
+        "is-this-you":
+          $ref: "#/components/schemas/IssuerOptions"
+        "cert:":
+          description: Types this cert authorises. Copied as sent.
+          examples: [["age"]]
+        "permit:":
+          description: |
+            Domains the cert may be submitted to. Copied as sent.
+            Use a single `*` for the wide permit.
+            Omit the field for issuer-only.
+          examples: [["*"], ["shop.example"]]
+        "req:":
+          description: Challenge material. Any JSON value.
+      additionalProperties: true
+
+    Cert:
+      type: object
+      required: [pubkey, issuer, api, start, expiry, reqid, sig]
+      description: |
+        Every field except `sig` is inside the signed object.
+        Verify by removing `sig`, canonicalising the rest with JCS,
+        and checking `sig` with the key from the TXT record at `pubkey`.
+      properties:
+        pubkey:
+          type: string
+          description: |
+            Full DNS name of the single-use key, with no trailing dot.
+            Shape: `<4x8 id>.<server id>`. Query this name for the TXT.
+          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1.example.com"]
+        issuer:
+          type: string
+          description: Domain the issuer controls.
+          examples: ["example.com"]
+        api:
+          type: string
+          format: uri
+          description: "`https://api.` plus the issuer domain. No path."
+          examples: ["https://api.example.com"]
+        start:
+          type: integer
+          description: Unix time, seconds, when the cert was signed.
+        expiry:
+          type: integer
+          description: Unix time, seconds, when the key is removed from DNS.
+        reqid:
+          type: string
+          description: |
+            A second 4x8 id for this server and this `start` time.
+            The request id. It is not a random extra field with another name.
+          examples: ["aeimquy1-bfjnrvz2-cgkosw37-dhlptx04"]
+        sig:
+          type: string
+          pattern: "^[A-Za-z0-9+/]+=*$"
+          description: |
+            Standard base64 of raw `r || s` (32 bytes + 32 bytes).
+            P-256 with SHA-256. Not DER. Not base64url.
+        "cert:":
+          type: array
+          items:
+            type: string
+        "permit:":
+          type: array
+          items:
+            type: string
+        "req:":
+          description: Copied from the request when the client sent it.
+      additionalProperties: true
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: |
+            `unsupported_alg` when `is-this-you.alg` is set and is not `ES256`.
+            `bad_request` for other refusals.
+            `payload_too_large` when the body exceeds 8192 bytes.
+          examples: ["unsupported_alg"]
+        message:
+          type: string
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        build:
+          type: string
+          description: Contents of /usr/local/etc/build.txt. Empty when unset.

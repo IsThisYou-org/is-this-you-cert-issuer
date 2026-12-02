@@ -1,0 +1,14 @@
+#!/bin/sh
+# Prepare the data volume and the TSIG key, then become busybox init.
+# The root filesystem is read-only. /run and /tmp are /dev/shm.
+set -eu
+mkdir -p \
+  /opt/data/log \
+  /opt/data/spool/tmp \
+  /opt/data/live \
+  /opt/data/knot \
+  /run/knot
+python3 -m cert_issuer.knotsetup || exec sleep 1000
+chown -R ity:ity /opt/data /run/knot
+chmod 0440 /run/knot/knot.conf /run/knot/tsig.key
+exec /sbin/init

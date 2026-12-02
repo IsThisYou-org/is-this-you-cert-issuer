@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: python -m pip install -r requirements-dev.txt
+      - name: ruff
+        run: ruff check src tests gunicorn.conf.py
+      - name: yapf
+        run: yapf --diff --recursive src tests gunicorn.conf.py
+      - name: OpenAPI
+        run: openapi-spec-validator openapi.yaml
+      - name: Unit tests
+        run: python -m pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dig
+        run: sudo apt-get update && sudo apt-get install -y bind9-dnsutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test libraries
+        run: python -m pip install cryptography dnspython
+      - name: Build
+        run: date +%Y%m%d.%H%M > build.txt && docker build -t is-this-you-cert-issuer:ci .
+      - name: Live test
+        run: python tests/functional/live.py

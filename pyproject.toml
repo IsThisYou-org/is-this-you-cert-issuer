@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 119
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+extend-select = ["C4", "SIM", "TCH", "B", "F"]
+ignore = ["SIM105"]
+
+[tool.yapf]
+based_on_style = "pep8"
+column_limit = 119
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,8 @@
+# busybox init. One respawn line per service.
+# A start-up failure sleeps instead of spinning:
+# 1000 setup, 1001 knot, 1002 de-spooler, 1003 API.
+::respawn:/usr/local/bin/start_syslog
+::respawn:/usr/local/bin/start_knot
+::respawn:/usr/local/bin/start_despool
+::respawn:/usr/local/bin/start_api
+::shutdown:/usr/local/bin/start_shutdown
