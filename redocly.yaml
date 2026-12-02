@@ -1,0 +1,7 @@
+# Recommended OpenAPI rules. `no-empty-servers` is off because the source
+# does not define a listen address or a public base URL, and this file must
+# not invent one.
+extends:
+  - recommended
+rules:
+  no-empty-servers: off

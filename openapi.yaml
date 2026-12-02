@@ -1,0 +1,27 @@
+openapi: 3.1.0
+info:
+  title: Is This You certificate issuer
+  summary: HTTP API implemented by this repository.
+  description: |
+    This document is derived from the source tree of
+    `is-this-you-cert-issuer`.
+
+    That tree does not contain an HTTP server, a route table, a request
+    handler, or a client of an HTTP API. No path, method, parameter,
+    request body, response body, authentication scheme, or status code is
+    implemented, so none is specified here.
+
+    Signed JSON does not appear in the source. JSON Canonicalization
+    Scheme (RFC 8785) and an embedded top-level signature are therefore
+    not specified. JSON Web Signature is not used either.
+
+    The source does not define a service version. `info.version` is
+    `0.0.0` because OpenAPI requires the field, not because a release
+    identifier was found in the code.
+
+    The repository licence is MIT.
+  version: "0.0.0"
+  license:
+    name: MIT
+    identifier: MIT
+paths: {}
