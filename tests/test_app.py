@@ -23,7 +23,6 @@ def test_issue_over_http(tmp_path):
             "payload": {
                 "cert:": ["age"],
                 "permit:": ["shop.example"],
-                "until": 2_000_000_000,
             },
         },
     )
@@ -31,7 +30,7 @@ def test_issue_over_http(tmp_path):
     cert = response.get_json()
     assert cert["expiry"] - cert["start"] == 120
     assert "lifetime" not in cert
-    assert cert["payload"]["until"] == 2_000_000_000
+    assert "until" not in cert["payload"]
     assert "alg" not in cert
     assert "until" not in cert
     assert cert["payload"]["permit:"] == ["shop.example"]
@@ -66,12 +65,24 @@ def test_lifetime_out_of_range(tmp_path):
     assert too_short.get_json()["error"] == "lifetime_out_of_range"
     assert pending(app.config["settings"].spool_dir) == []
 
-    omitted = client.post("/v1/certs", json={"payload": {"until": 4_000_000_000, "cert:": ["age"]}})
+    omitted = client.post("/v1/certs", json={"payload": {"cert:": ["age"]}})
     cert = omitted.get_json()
     assert omitted.status_code == 201
-    assert cert["payload"]["until"] == 4_000_000_000
     assert cert["expiry"] - cert["start"] == 10
     assert "lifetime" not in cert
+
+    capped = client.post(
+        "/v1/certs",
+        json={
+            "lifetime": 10,
+            "payload": {
+                "until": 4_000_000_000,
+                "cert:": ["age"]
+            }
+        },
+    )
+    assert capped.status_code == 400
+    assert capped.get_json()["error"] == "lifetime_too_short_for_contract"
 
 
 def test_claim_outside_payload_is_rejected(tmp_path):

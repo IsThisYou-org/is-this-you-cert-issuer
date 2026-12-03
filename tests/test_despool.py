@@ -10,7 +10,7 @@ _NOW = 1_700_000_000
 
 def test_add_then_delete(tmp_path):
     cfg = settings(tmp_path)
-    _cert, job = issue_cert({"lifetime": 10, "payload": {"until": _NOW + 100, "cert:": ["age"]}}, cfg, now=_NOW)
+    _cert, job = issue_cert({"lifetime": 10, "payload": {"cert:": ["age"]}}, cfg, now=_NOW)
     submit(cfg.spool_dir, job)
     calls = []
 

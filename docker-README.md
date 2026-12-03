@@ -39,7 +39,7 @@ TXT at the `pubkey` in the response. Two strings:
 | --- | --- |
 | `ISSUER` | `example.com` |
 | `SERVER_ID` | same as `ISSUER` |
-| `MIN_LIFETIME` | `1` |
+| `MIN_LIFETIME` | `60` |
 | `MAX_LIFETIME` | `7776000` (90 days) |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) |
 | `SYSLOG_STDOUT` | unset. `Y` logs to stdout. |

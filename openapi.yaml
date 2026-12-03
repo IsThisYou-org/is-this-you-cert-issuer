@@ -147,6 +147,10 @@ components:
             Outside the configured minimum and maximum is
             error `lifetime_out_of_range`.
             Not copied into the cert.
+            When `payload.until` is set, this value must also be
+            at least 604800 seconds (one week). Shorter is
+            `lifetime_too_short_for_contract`. The contract end
+            may still make the final `expiry` shorter than a week.
           examples: [3600]
         payload:
           $ref: "#/components/schemas/Payload"
@@ -223,6 +227,7 @@ components:
           description: |
             `unsupported_alg` when `alg` is set and is not `ES256`.
             `lifetime_out_of_range` when `lifetime` is outside the configured range.
+            `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
             `contract_expired` when `payload.until` is not after `start`.
             `bad_request` for other refusals.
             `payload_too_large` when the body exceeds 8192 bytes.

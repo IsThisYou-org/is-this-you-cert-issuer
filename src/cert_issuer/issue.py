@@ -23,6 +23,9 @@ from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
 _TOP_LEVEL = frozenset({"payload", "alg", "lifetime"})
+# A cert that names a contract end must be asked for at least this long
+# before that end can cap it. Not configurable.
+CONTRACT_MIN_LIFETIME = 7 * 86400
 
 
 class IssueError(Exception):
@@ -113,6 +116,12 @@ def _expiry(start: int, lifetime: int, payload: dict | None) -> int:
         raise IssueError(400, "bad_request", "payload.until must be a whole number of Unix seconds")
     if until <= start:
         raise IssueError(400, "contract_expired", "payload.until must be after start")
+    if lifetime < CONTRACT_MIN_LIFETIME:
+        raise IssueError(
+            400,
+            "lifetime_too_short_for_contract",
+            f"lifetime must be at least {CONTRACT_MIN_LIFETIME} seconds when payload.until is set",
+        )
     if until < expiry:
         return until
     return expiry

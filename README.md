@@ -28,7 +28,12 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 
 `payload.until` is the contract end, if the client sends one. The issuer does not change that value.
 
-If it is present, the cert cannot outlive it: `expiry` is the earlier of `start` plus `lifetime` and `payload.until`. If `payload.until` is not after `start`, the answer is HTTP 400, error `contract_expired`. If it is absent, `expiry` is only `start` plus `lifetime`.
+If it is present, two rules apply.
+
+* The requested `lifetime` (or the 90-day default) must be at least one week, 604800 seconds. That number is fixed. Shorter is HTTP 400, error `lifetime_too_short_for_contract`.
+* `expiry` is then the earlier of `start` plus `lifetime` and `payload.until`. A final cert may therefore be shorter than a week. If `payload.until` is not after `start`, the answer is HTTP 400, error `contract_expired`.
+
+If `payload.until` is absent, there is no one-week rule. A single-use cert can be short, down to `MIN_LIFETIME`.
 
 Usual fields inside `payload`:
 
@@ -68,6 +73,7 @@ JSON: `{"error": "...", "message": "..."}`
 | --- | --- | --- |
 | 400 | `unsupported_alg` | `alg` is set and is not `ES256`. |
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
+| 400 | `lifetime_too_short_for_contract` | `payload.until` is set and `lifetime` is under one week. |
 | 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
 | 400 | `bad_request` | Bad JSON, an unknown top-level field, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
@@ -163,7 +169,7 @@ You should see `"ES256"` and the base64 key.
 | --- | --- | --- |
 | `ISSUER` | `example.com` | Domain in the cert. `api` is `https://api.` plus this. |
 | `SERVER_ID` | same as `ISSUER` | Zone this process owns. Keys are `<4x8>.<SERVER_ID>`. |
-| `MIN_LIFETIME` | `1` | Shortest `lifetime`, in seconds. |
+| `MIN_LIFETIME` | `60` | Shortest `lifetime`, in seconds. Short enough for a login challenge. |
 | `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |
 | `SYSLOG_SERVER` | unset | Send logs to this host. |

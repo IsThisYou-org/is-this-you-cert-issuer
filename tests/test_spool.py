@@ -14,7 +14,6 @@ def test_magic_and_compact_sorted_json(tmp_path):
             "lifetime": 15,
             "payload": {
                 "cert:": ["age"],
-                "until": 1_790_000_000,
             },
         },
         settings(tmp_path),

@@ -13,7 +13,7 @@ from pathlib import Path
 # Seconds. A requested lifetime must fall inside min..max.
 # 90 days is the span used when the request omits lifetime.
 LIFETIME_FLOOR = 1
-DEFAULT_MIN_LIFETIME = 1
+DEFAULT_MIN_LIFETIME = 60
 DEFAULT_LIFETIME = 90 * 86400
 DEFAULT_MAX_LIFETIME = 90 * 86400
 LIFETIME_CEILING = 366 * 86400

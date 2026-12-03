@@ -129,7 +129,6 @@ def _post(port: int) -> dict:
             "cert:": ["age"],
             "permit:": ["*"],
             "req:": "live",
-            "until": 1_800_000_000,
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -156,7 +155,7 @@ def _check_cert_shape(cert: dict) -> None:
         raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
     if cert["expiry"] - cert["start"] != LIFETIME:
         raise SystemExit("lifetime was not applied to expiry")
-    if cert["payload"].get("until") != 1_800_000_000 or cert["payload"].get("cert:") != ["age"]:
+    if cert["payload"].get("cert:") != ["age"] or "until" in cert["payload"]:
         raise SystemExit("payload was not copied")
     label, dot, rest = cert["pubkey"].partition(".")
     if dot != "." or rest != SERVER_ID:

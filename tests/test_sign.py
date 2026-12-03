@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from cert_issuer.issue import IssueError, issue_cert
+from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import KEY_ALGORITHM, KEY_TTL
@@ -34,7 +34,6 @@ def test_round_trip_and_record(tmp_path):
             "cert:": ["age"],
             "permit:": ["*"],
             "req:": "challenge",
-            "until": _NOW + 90,
         },
     }
     cert, job = _issue(tmp_path, body)
@@ -45,7 +44,6 @@ def test_round_trip_and_record(tmp_path):
     assert cert["api"] == "https://api.example.com"
     assert cert["start"] == _NOW
     assert cert["expiry"] == _NOW + 90
-    assert cert["payload"]["until"] == _NOW + 90
     assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["*"]
     assert cert["payload"]["req:"] == "challenge"
@@ -159,30 +157,45 @@ def test_lifetime_range(tmp_path):
 
 
 def test_contract_end_caps_expiry(tmp_path):
-    later = _NOW + 1000
-    cert, job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": later, "cert:": ["age"]}})
-    assert cert["expiry"] == _NOW + 30
+    wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
+    week = CONTRACT_MIN_LIFETIME
+    later = _NOW + week + 100
+    body = {"lifetime": week, "payload": {"until": later, "cert:": ["age"]}}
+    cert, job = _issue(tmp_path, body, **wide)
+    assert cert["expiry"] == _NOW + week
     assert cert["payload"]["until"] == later
+    assert cert["payload"]["cert:"] == ["age"]
     assert decode_job(Path("job"), job).expires_at == cert["expiry"]
 
     sooner = _NOW + 10
-    cert, job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": sooner}})
+    cert, job = _issue(tmp_path, {"lifetime": week, "payload": {"until": sooner}}, **wide)
     assert cert["expiry"] == sooner
     assert cert["payload"]["until"] == sooner
     assert decode_job(Path("job"), job).expires_at == sooner
 
-    exact = _NOW + 30
-    cert, _job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": exact}})
+    exact = _NOW + week
+    cert, _job = _issue(tmp_path, {"lifetime": week, "payload": {"until": exact}}, **wide)
     assert cert["expiry"] == exact
+
+    short = {"lifetime": week - 1, "payload": {"until": later}}
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, short, **wide)
+    assert caught.value.status == 400
+    assert caught.value.error == "lifetime_too_short_for_contract"
+
+    short_default = {"min_lifetime": 1, "default_lifetime": 60, "max_lifetime": 90 * 86400}
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, {"payload": {"until": later}}, **short_default)
+    assert caught.value.error == "lifetime_too_short_for_contract"
 
     for ended in (_NOW, _NOW - 5):
         with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, {"lifetime": 30, "payload": {"until": ended}})
+            _issue(tmp_path, {"lifetime": week, "payload": {"until": ended}}, **wide)
         assert caught.value.status == 400
         assert caught.value.error == "contract_expired"
 
     with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"payload": {"until": "soon"}})
+        _issue(tmp_path, {"lifetime": week, "payload": {"until": "soon"}}, **wide)
     assert caught.value.status == 400
     assert caught.value.error == "bad_request"
 
