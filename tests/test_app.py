@@ -1,4 +1,4 @@
-"""HTTP behaviour, including the is-this-you options object."""
+"""HTTP behaviour for payload and alg."""
 
 import base64
 
@@ -18,28 +18,30 @@ def test_issue_over_http(tmp_path):
     response = client.post(
         "/v1/certs",
         json={
-            "is-this-you": {
-                "alg": KEY_ALGORITHM,
-                "lifetime": 120,
+            "alg": KEY_ALGORITHM,
+            "lifetime": 120,
+            "payload": {
+                "cert:": ["age"],
+                "permit:": ["shop.example"],
+                "until": 2_000_000_000,
             },
-            "cert:": ["age"],
-            "permit:": ["shop.example"],
         },
     )
     assert response.status_code == 201
     cert = response.get_json()
     assert cert["expiry"] - cert["start"] == 120
-    assert "is-this-you" not in cert
-    assert "alg" not in cert
     assert "lifetime" not in cert
-    assert cert["permit:"] == ["shop.example"]
+    assert cert["payload"]["until"] == 2_000_000_000
+    assert "alg" not in cert
+    assert "until" not in cert
+    assert cert["payload"]["permit:"] == ["shop.example"]
     assert len(base64.b64decode(cert["sig"])) == 64
     assert len(pending(app.config["settings"].spool_dir)) == 1
 
 
 def test_unsupported_alg_is_json(tmp_path):
     client, app = _client(tmp_path)
-    response = client.post("/v1/certs", json={"is-this-you": {"alg": "RS256"}, "cert:": ["age"]})
+    response = client.post("/v1/certs", json={"alg": "RS256", "payload": {"cert:": ["age"]}})
     assert response.status_code == 400
     body = response.get_json()
     assert body["error"] == "unsupported_alg"
@@ -49,31 +51,34 @@ def test_unsupported_alg_is_json(tmp_path):
 
 def test_wrong_case_alg(tmp_path):
     client, _app = _client(tmp_path)
-    response = client.post("/v1/certs", json={"is-this-you": {"alg": "es256"}, "req:": "x"})
+    response = client.post("/v1/certs", json={"alg": "es256", "payload": {"req:": "x"}})
     assert response.status_code == 400
     assert response.get_json()["error"] == "unsupported_alg"
 
 
-def test_lifetime_over_max(tmp_path):
-    client, app = _client(tmp_path, max_lifetime=50, default_lifetime=10)
-    response = client.post("/v1/certs", json={"is-this-you": {"lifetime": 51}, "cert:": ["age"]})
-    assert response.status_code == 400
-    assert response.get_json()["error"] == "bad_request"
+def test_lifetime_out_of_range(tmp_path):
+    client, app = _client(tmp_path, min_lifetime=5, max_lifetime=50, default_lifetime=10)
+    too_long = client.post("/v1/certs", json={"lifetime": 51, "payload": {"cert:": ["age"]}})
+    assert too_long.status_code == 400
+    assert too_long.get_json()["error"] == "lifetime_out_of_range"
+    too_short = client.post("/v1/certs", json={"lifetime": 4})
+    assert too_short.status_code == 400
+    assert too_short.get_json()["error"] == "lifetime_out_of_range"
     assert pending(app.config["settings"].spool_dir) == []
 
-    omitted = client.post("/v1/certs", json={"cert:": ["age"]})
+    omitted = client.post("/v1/certs", json={"payload": {"until": 4_000_000_000, "cert:": ["age"]}})
     cert = omitted.get_json()
     assert omitted.status_code == 201
+    assert cert["payload"]["until"] == 4_000_000_000
     assert cert["expiry"] - cert["start"] == 10
-    assert "is-this-you" not in cert
+    assert "lifetime" not in cert
 
 
-def test_permit_absent_stays_absent(tmp_path):
+def test_claim_outside_payload_is_rejected(tmp_path):
     client, _app = _client(tmp_path)
-    response = client.post("/v1/certs", json={"cert:": ["id"]})
-    cert = response.get_json()
-    assert response.status_code == 201
-    assert "permit:" not in cert
+    response = client.post("/v1/certs", json={"payload": {"cert:": ["id"]}, "permit:": ["*"]})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "bad_request"
 
 
 def test_bad_json(tmp_path):

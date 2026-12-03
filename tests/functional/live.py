@@ -86,6 +86,8 @@ def _run() -> None:
             "-e",
             f"SERVER_ID={SERVER_ID}",
             "-e",
+            "MIN_LIFETIME=1",
+            "-e",
             "SYSLOG_STDOUT=Y",
             IMAGE,
         ],
@@ -121,13 +123,14 @@ def _wait_health(port: int) -> None:
 
 def _post(port: int) -> dict:
     payload = {
-        "is-this-you": {
-            "alg": "ES256",
-            "lifetime": LIFETIME,
+        "alg": "ES256",
+        "lifetime": LIFETIME,
+        "payload": {
+            "cert:": ["age"],
+            "permit:": ["*"],
+            "req:": "live",
+            "until": 1_800_000_000,
         },
-        "cert:": ["age"],
-        "permit:": ["*"],
-        "req:": "live",
     }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -147,12 +150,14 @@ def _post(port: int) -> dict:
 
 
 def _check_cert_shape(cert: dict) -> None:
-    if "is-this-you" in cert or "alg" in cert or "lifetime" in cert:
-        raise SystemExit(f"issuer options were not stripped: {sorted(cert)}")
-    if cert["issuer"] != ISSUER or cert["api"] != f"https://api.{ISSUER}":
-        raise SystemExit(f"issuer fields are wrong: {cert['issuer']} {cert['api']}")
+    if "alg" in cert or "lifetime" in cert or "until" in cert:
+        raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
+    if cert.get("issuer") != ISSUER or cert["api"] != f"https://api.{ISSUER}":
+        raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
     if cert["expiry"] - cert["start"] != LIFETIME:
-        raise SystemExit("lifetime was not applied")
+        raise SystemExit("lifetime was not applied to expiry")
+    if cert["payload"].get("until") != 1_800_000_000 or cert["payload"].get("cert:") != ["age"]:
+        raise SystemExit("payload was not copied")
     label, dot, rest = cert["pubkey"].partition(".")
     if dot != "." or rest != SERVER_ID:
         raise SystemExit(f"pubkey is not under the server id: {cert['pubkey']}")

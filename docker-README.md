@@ -20,7 +20,7 @@ HTTP is port 8080. Put TLS in front.
 ```
 curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -H 'content-type: application/json' \
-  -d '{"is-this-you":{"lifetime":3600},"cert:":["age"],"permit:":["*"]}'
+  -d '{"lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}'
 ```
 
 ## Record
@@ -39,8 +39,9 @@ TXT at the `pubkey` in the response. Two strings:
 | --- | --- |
 | `ISSUER` | `example.com` |
 | `SERVER_ID` | same as `ISSUER` |
-| `MAX_LIFETIME` | `604800` |
-| `DEFAULT_LIFETIME` | `86400` |
+| `MIN_LIFETIME` | `1` |
+| `MAX_LIFETIME` | `7776000` (90 days) |
+| `DEFAULT_LIFETIME` | `7776000` (90 days) |
 | `SYSLOG_STDOUT` | unset. `Y` logs to stdout. |
 | `SYSLOG_SERVER` | unset. Host to send syslog to. |
 

@@ -38,9 +38,10 @@ paths:
       summary: Sign a cert and publish its key
       description: |
         The issuer adds `pubkey`, `issuer`, `api`, `start`, `expiry`,
-        and `reqid`, then signs. Issuer options live in `is-this-you`.
-        That whole object is removed before signing. Every other
-        property is copied into the cert unchanged.
+        and `reqid`, then signs. Client data is only the `payload`
+        object, copied unchanged.         `lifetime` sets `expiry` and is not copied into the cert.
+        If `payload.until` is present, `expiry` is the earlier of
+        `start` plus `lifetime` and that contract end.
 
         Publication is asynchronous. The response comes back when the
         spool file is written. The TXT record appears a moment later.
@@ -52,24 +53,19 @@ paths:
               $ref: "#/components/schemas/CertRequest"
             examples:
               age:
-                summary: Age cert, default algorithm
+                summary: Age cert for one hour
                 value:
-                  "is-this-you":
-                    lifetime: 3600
-                  "cert:": ["age"]
-                  "permit:": ["*"]
-              namedAlg:
-                summary: Same, with alg set
-                value:
-                  "is-this-you":
-                    alg: ES256
-                    lifetime: 600
-                  "cert:": ["id"]
-                  "permit:": ["shop.example"]
+                  alg: ES256
+                  lifetime: 3600
+                  payload:
+                    "cert:": ["age"]
+                    "permit:": ["*"]
+                    until: 1790000000
               challenge:
-                summary: A challenge
+                summary: A challenge, default lifetime
                 value:
-                  "req:": "reply-to-the-site"
+                  payload:
+                    "req:": "reply-to-the-site"
       responses:
         "201":
           description: Signed cert. The key is queued for DNS.
@@ -90,10 +86,15 @@ paths:
                     error: unsupported_alg
                     message: alg must be ES256
                 lifetime:
-                  summary: lifetime is too long
+                  summary: lifetime is outside the configured range
                   value:
-                    error: bad_request
-                    message: lifetime must be from 1 to 604800 seconds
+                    error: lifetime_out_of_range
+                    message: lifetime must be from 1 to 7776000 seconds
+                contract:
+                  summary: contract end is not after start
+                  value:
+                    error: contract_expired
+                    message: payload.until must be after start
         "413":
           description: The body is larger than 8192 bytes.
           content:
@@ -121,60 +122,34 @@ paths:
 
 components:
   schemas:
-    IssuerOptions:
+    CertRequest:
       type: object
+      additionalProperties: false
       description: |
-        Options for this issuer. The whole object is removed before
-        signing. It is never a claim. New options are added here so
-        they cannot clash with the client's own properties.
+        `payload` is copied into the cert unchanged.
+        `payload.until` is a contract end when the client sends one.
+        The issuer does not read it.
       properties:
         alg:
           type: string
           description: |
             Optional. Absent or `ES256` is accepted.
-            Any other value, including a different case, is rejected
-            with error `unsupported_alg`.
+            Any other value is rejected with error `unsupported_alg`.
+            Not copied into the cert.
           examples: ["ES256"]
         lifetime:
           type: integer
           minimum: 1
           description: |
-            Requested lifetime in whole seconds.
+            Optional lifetime in whole seconds.
             `expiry` becomes `start` plus this value.
-            If omitted, the issuer uses its default (86400 seconds).
-            Values above the configured maximum are rejected.
+            If omitted, the default is 7776000 (90 days).
+            Outside the configured minimum and maximum is
+            error `lifetime_out_of_range`.
+            Not copied into the cert.
           examples: [3600]
-      additionalProperties: false
-
-    CertRequest:
-      type: object
-      description: |
-        Claim fields are copied into the cert unchanged.
-
-        `cert:` lists the types the cert authorises.
-        `permit:` lists domains the cert may be submitted to.
-        If `permit:` is absent, verifiers treat it as issuer-only.
-        `permit:` of `["*"]` means it may be submitted anywhere.
-        That wide permit is for age and ID certs.
-        A challenge uses `req:`.
-
-        Issuer options are not claims. They go in `is-this-you`.
-        At least one claim field is required.
-      properties:
-        "is-this-you":
-          $ref: "#/components/schemas/IssuerOptions"
-        "cert:":
-          description: Types this cert authorises. Copied as sent.
-          examples: [["age"]]
-        "permit:":
-          description: |
-            Domains the cert may be submitted to. Copied as sent.
-            Use a single `*` for the wide permit.
-            Omit the field for issuer-only.
-          examples: [["*"], ["shop.example"]]
-        "req:":
-          description: Challenge material. Any JSON value.
-      additionalProperties: true
+        payload:
+          $ref: "#/components/schemas/Payload"
 
     Cert:
       type: object
@@ -204,7 +179,12 @@ components:
           description: Unix time, seconds, when the cert was signed.
         expiry:
           type: integer
-          description: Unix time, seconds, when the key is removed from DNS.
+          description: |
+            Unix time, seconds, when the DNS key is removed.
+            `start` plus the accepted lifetime, or `payload.until`
+            when that contract end is sooner.
+        payload:
+          $ref: "#/components/schemas/Payload"
         reqid:
           type: string
           description: |
@@ -217,17 +197,22 @@ components:
           description: |
             Standard base64 of raw `r || s` (32 bytes + 32 bytes).
             P-256 with SHA-256. Not DER. Not base64url.
-        "cert:":
-          type: array
-          items:
-            type: string
-        "permit:":
-          type: array
-          items:
-            type: string
-        "req:":
-          description: Copied from the request when the client sent it.
+      additionalProperties: false
+
+    Payload:
+      type: object
       additionalProperties: true
+      description: |
+        Client data, copied unchanged.
+        `cert:` lists authorised types.
+        `permit:` lists domains it may be submitted to.
+        Absent `permit:` means issuer-only.
+        `["*"]` means anywhere, used for age and ID.
+        `req:` is challenge material.
+        `until` is a contract end, Unix seconds, when the client sends one.
+        The issuer does not change it. If it is not after `start`,
+        the request is rejected with `contract_expired`. If it is
+        sooner than `start` plus `lifetime`, it caps `expiry`.
 
     Error:
       type: object
@@ -236,7 +221,9 @@ components:
         error:
           type: string
           description: |
-            `unsupported_alg` when `is-this-you.alg` is set and is not `ES256`.
+            `unsupported_alg` when `alg` is set and is not `ES256`.
+            `lifetime_out_of_range` when `lifetime` is outside the configured range.
+            `contract_expired` when `payload.until` is not after `start`.
             `bad_request` for other refusals.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["unsupported_alg"]

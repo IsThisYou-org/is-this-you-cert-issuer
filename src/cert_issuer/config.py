@@ -1,7 +1,7 @@
 """Runtime settings.
 
 Only a few values come from the environment. Ports, the signature
-algorithm, the minimum lifetime, and the TXT TTL are fixed in code.
+algorithm, and the TXT TTL are fixed in code.
 """
 
 from __future__ import annotations
@@ -10,11 +10,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-# Seconds. A client may ask for a very short lifetime so a record can be
-# removed in a test. The configured maximum cannot exceed the ceiling.
-MIN_LIFETIME = 1
-DEFAULT_LIFETIME = 86400
-DEFAULT_MAX_LIFETIME = 7 * 86400
+# Seconds. A requested lifetime must fall inside min..max.
+# 90 days is the span used when the request omits lifetime.
+LIFETIME_FLOOR = 1
+DEFAULT_MIN_LIFETIME = 1
+DEFAULT_LIFETIME = 90 * 86400
+DEFAULT_MAX_LIFETIME = 90 * 86400
 LIFETIME_CEILING = 366 * 86400
 
 HTTP_PORT = 8080
@@ -44,6 +45,7 @@ class ConfigError(ValueError):
 class Settings:
     issuer: str
     server_id: str
+    min_lifetime: int
     max_lifetime: int
     default_lifetime: int
     spool_dir: Path = DATA_DIR / "spool"
@@ -67,16 +69,19 @@ class Settings:
         issuer = _hostname(_optional("ISSUER", "example.com"), "ISSUER")
         server_raw = os.environ.get("SERVER_ID", "").strip()
         server_id = issuer if server_raw == "" else _hostname(server_raw, "SERVER_ID")
+        minimum = _seconds("MIN_LIFETIME", DEFAULT_MIN_LIFETIME)
         maximum = _seconds("MAX_LIFETIME", DEFAULT_MAX_LIFETIME)
         default = _seconds("DEFAULT_LIFETIME", DEFAULT_LIFETIME)
-        if maximum < MIN_LIFETIME or maximum > LIFETIME_CEILING:
-            raise ConfigError(f"MAX_LIFETIME must be from {MIN_LIFETIME} to {LIFETIME_CEILING} seconds")
-        if default < MIN_LIFETIME or default > maximum:
-            raise ConfigError("DEFAULT_LIFETIME must be at least "
-                              f"{MIN_LIFETIME} and no more than MAX_LIFETIME")
+        if minimum < LIFETIME_FLOOR or minimum > LIFETIME_CEILING:
+            raise ConfigError(f"MIN_LIFETIME must be from {LIFETIME_FLOOR} to {LIFETIME_CEILING} seconds")
+        if maximum < minimum or maximum > LIFETIME_CEILING:
+            raise ConfigError(f"MAX_LIFETIME must be from {minimum} to {LIFETIME_CEILING} seconds")
+        if default < minimum or default > maximum:
+            raise ConfigError("DEFAULT_LIFETIME must be from MIN_LIFETIME to MAX_LIFETIME")
         return cls(
             issuer=issuer,
             server_id=server_id,
+            min_lifetime=minimum,
             max_lifetime=maximum,
             default_lifetime=default,
         )

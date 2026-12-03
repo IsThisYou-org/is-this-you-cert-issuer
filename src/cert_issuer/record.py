@@ -1,8 +1,8 @@
 """The TXT record that publishes one single-use public key.
 
 Change ``KEY_ALGORITHM`` to rename the algorithm. It is the first
-character-string of the TXT record, and the only ``alg`` value
-``is-this-you`` may carry. The signature bytes do not change with the label:
+character-string of the TXT record, and the only ``alg`` value a
+request may send. The signature bytes do not change with the label:
 they stay raw ``r || s`` for P-256, standard base64.
 
 The record is one TXT rdata with two character-strings::

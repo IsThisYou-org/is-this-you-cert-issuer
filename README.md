@@ -18,26 +18,30 @@ The container listens on port **8080**. Plain HTTP. Put a TLS shedder in front.
 
 ### Request
 
-Issuer options go in one object, `is-this-you`. The issuer reads it, then removes the whole object before signing.
+Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 
-Everything else is the client's payload. It is copied into the cert unchanged. A claim named `lifetime` or `alg` stays a claim. It is not an option.
-
-| Field inside `is-this-you` | Required | What happens |
+| Field | Required | What happens |
 | --- | --- | --- |
-| `lifetime` | no | Seconds the cert should live. Default 86400. Cannot exceed the configured maximum. |
-| `alg` | no | Absent or `ES256` is accepted. Anything else is HTTP 400, error `unsupported_alg`. |
+| `payload` | no | The client's data. Copied into the cert unchanged. |
+| `alg` | no | Absent or `ES256` is accepted. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
+| `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
 
-New issuer options will go in this same object.
+`payload.until` is the contract end, if the client sends one. The issuer does not change that value.
 
-| Claim field | What it means |
+If it is present, the cert cannot outlive it: `expiry` is the earlier of `start` plus `lifetime` and `payload.until`. If `payload.until` is not after `start`, the answer is HTTP 400, error `contract_expired`. If it is absent, `expiry` is only `start` plus `lifetime`.
+
+Usual fields inside `payload`:
+
+| Field | What it means |
 | --- | --- |
 | `cert:` | Types the cert authorises. Example: `["age"]`. |
 | `permit:` | Domains the cert may be sent to. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
 | `req:` | Challenge material. |
+| `until` | Contract end, Unix seconds. Plain client data. |
 
-Send at least one claim. The options object alone is not enough.
-
-Do not send `pubkey`, `issuer`, `api`, `start`, `expiry`, `reqid`, or `sig`. The issuer sets those.
+```json
+{"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"],"until":1790000000}}
+```
 
 ### Response
 
@@ -49,13 +53,10 @@ HTTP 201. JSON object.
 | `issuer` | Domain this issuer controls. |
 | `api` | `https://api.` plus `issuer`. No path. |
 | `start` | Unix time, seconds. |
-| `expiry` | Unix time, seconds. `start` plus the lifetime. |
+| `expiry` | Unix time, seconds. `start` plus `lifetime`. |
 | `reqid` | 4×8 request id for this server and this `start`. |
+| `payload` | Your payload, unchanged. Omitted when you did not send one. |
 | `sig` | The signature. See below. |
-
-Claim fields from the request are in the object too.
-
-`is-this-you` is not in the object.
 
 The TXT record shows up a moment later. The response is sent when the publish job is queued.
 
@@ -65,8 +66,10 @@ JSON: `{"error": "...", "message": "..."}`
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `unsupported_alg` | `is-this-you.alg` is set and is not `ES256`. |
-| 400 | `bad_request` | Bad JSON, bad lifetime, or no claims. |
+| 400 | `unsupported_alg` | `alg` is set and is not `ES256`. |
+| 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
+| 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
+| 400 | `bad_request` | Bad JSON, an unknown top-level field, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
@@ -123,7 +126,7 @@ The server id is the key's full DNS name minus the first label.
 
 Each server owns its own sub-domain, so many servers can sit behind nginx.
 
-`pubkey` in the cert is the full DNS name to query. Do not join it with `issuer`.
+`pubkey` in the cert is the full DNS name to query.
 
 ## Run
 
@@ -143,7 +146,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
 ```
 curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -H 'content-type: application/json' \
-  -d '{"is-this-you":{"lifetime":3600},"cert:":["age"],"permit:":["*"]}'
+  -d '{"lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}'
 ```
 
 Then:
@@ -160,8 +163,9 @@ You should see `"ES256"` and the base64 key.
 | --- | --- | --- |
 | `ISSUER` | `example.com` | Domain in the cert. `api` is `https://api.` plus this. |
 | `SERVER_ID` | same as `ISSUER` | Zone this process owns. Keys are `<4x8>.<SERVER_ID>`. |
-| `MAX_LIFETIME` | `604800` (7 days) | Longest lifetime, in seconds. Hard ceiling is 366 days. |
-| `DEFAULT_LIFETIME` | `86400` (1 day) | Used when `is-this-you` omits `lifetime`. |
+| `MIN_LIFETIME` | `1` | Shortest `lifetime`, in seconds. |
+| `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |
+| `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |
 | `SYSLOG_SERVER` | unset | Send logs to this host. |
 | `SYSLOG_STDOUT` | unset | `Y` prints logs on stdout. |
 
@@ -172,7 +176,6 @@ These are fixed in code:
 * HTTP port 8080
 * DNS port 53
 * Algorithm `ES256`, P-256, SHA-256
-* Minimum lifetime 1 second
 * TXT TTL 60 seconds
 * Body limit 8192 bytes
 
@@ -187,7 +190,7 @@ Alpine 3.24. Read-only root. `/run` and `/tmp` are `/dev/shm`. Data is `/opt/dat
 | Process | Role |
 | --- | --- |
 | Knot | Authoritative for the server zone. Unsigned. |
-| de-spooler | Reads spool jobs. Updates Knot. Deletes keys at expiry. |
+| de-spooler | Reads spool jobs. Updates Knot. Deletes keys at `expiry`. |
 | gunicorn | The HTTP API. |
 
 Knot accepts updates only from `127.0.0.1` and only with a TSIG key.

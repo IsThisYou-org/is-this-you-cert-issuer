@@ -9,6 +9,7 @@ def settings(tmp_path, **overrides) -> Settings:
     values = {
         "issuer": "example.com",
         "server_id": "iss1.example.com",
+        "min_lifetime": 1,
         "max_lifetime": 1000,
         "default_lifetime": 60,
         "spool_dir": tmp_path / "spool",

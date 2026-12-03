@@ -1,4 +1,4 @@
-"""Signing, the TXT record, and stripping the issuer options object."""
+"""Signing, the TXT record, and an untouched client payload."""
 
 import base64
 from pathlib import Path
@@ -28,26 +28,27 @@ def _issue(tmp_path, body, **overrides):
 
 def test_round_trip_and_record(tmp_path):
     body = {
-        "is-this-you": {
-            "lifetime": 90,
-            "alg": "ES256",
+        "alg": "ES256",
+        "lifetime": 90,
+        "payload": {
+            "cert:": ["age"],
+            "permit:": ["*"],
+            "req:": "challenge",
+            "until": _NOW + 90,
         },
-        "cert:": ["age"],
-        "permit:": ["*"],
-        "req:": "challenge",
     }
     cert, job = _issue(tmp_path, body)
 
-    assert "is-this-you" not in cert
-    assert "lifetime" not in cert
     assert "alg" not in cert
+    assert "lifetime" not in cert
     assert cert["issuer"] == "example.com"
     assert cert["api"] == "https://api.example.com"
     assert cert["start"] == _NOW
     assert cert["expiry"] == _NOW + 90
-    assert cert["cert:"] == ["age"]
-    assert cert["permit:"] == ["*"]
-    assert cert["req:"] == "challenge"
+    assert cert["payload"]["until"] == _NOW + 90
+    assert cert["payload"]["cert:"] == ["age"]
+    assert cert["payload"]["permit:"] == ["*"]
+    assert cert["payload"]["req:"] == "challenge"
     assert verify(cert["reqid"], "iss1.example.com", _NOW)
     label, _, rest = cert["pubkey"].partition(".")
     assert rest == "iss1.example.com"
@@ -58,7 +59,7 @@ def test_round_trip_and_record(tmp_path):
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, cert["pubkey"])
+    public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
     der = encode_dss_signature(
         int.from_bytes(raw[:32], "big"),
         int.from_bytes(raw[32:], "big"),
@@ -66,49 +67,42 @@ def test_round_trip_and_record(tmp_path):
     public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
 
 
-def test_lifetime_default_and_maximum(tmp_path):
-    cert, _job = _issue(tmp_path, {"cert:": ["id"]})
-    assert cert["expiry"] - cert["start"] == 60
+def test_expiry_is_the_server_default(tmp_path):
+    cert, job = _issue(tmp_path, {"payload": {"cert:": ["id"]}})
+    assert cert["expiry"] == _NOW + 60
+    assert "until" not in cert["payload"]
+    assert cert["payload"]["cert:"] == ["id"]
+    decoded = decode_job(Path("job"), job)
+    assert decoded.expires_at == cert["expiry"]
 
-    cert, _job = _issue(tmp_path, {"is-this-you": {"lifetime": 1000}, "cert:": ["id"]})
-    assert cert["expiry"] - cert["start"] == 1000
-    assert "is-this-you" not in cert
-
-    for bad in (1001, 0, -5, True, 10.5, "90"):
-        with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, {"is-this-you": {"lifetime": bad}, "cert:": ["id"]})
-        assert caught.value.status == 400
-        assert caught.value.error == "bad_request"
+    bare, _job = _issue(tmp_path, {})
+    assert "payload" not in bare
+    assert bare["expiry"] == _NOW + 60
 
 
-def test_client_lifetime_is_a_claim(tmp_path):
-    """A payload property named lifetime is not the requested lifetime."""
-
-    cert, _job = _issue(tmp_path, {"lifetime": 5, "cert:": ["age"]})
-    assert cert["lifetime"] == 5
-    assert cert["expiry"] - cert["start"] == 60
-    assert "is-this-you" not in cert
-
-
-def test_alg_absent_or_es256_is_stripped(tmp_path):
-    bodies = (
+def test_payload_is_copied_unchanged(tmp_path):
+    cert, _job = _issue(
+        tmp_path,
         {
-            "cert:": ["age"]
-        },
-        {
-            "is-this-you": {},
-            "cert:": ["age"]
-        },
-        {
-            "is-this-you": {
-                "alg": "ES256"
+            "payload": {
+                "cert:": "age",
+                "permit:": ["shop.example", "*"],
+                "note": {
+                    "n": 1
+                },
             },
-            "cert:": ["age"]
         },
     )
-    for body in bodies:
+    assert cert["payload"]["cert:"] == "age"
+    assert cert["payload"]["permit:"] == ["shop.example", "*"]
+    assert cert["payload"]["note"] == {"n": 1}
+    assert "until" not in cert["payload"]
+    assert "cert:" not in cert
+
+
+def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
+    for body in ({}, {"alg": "ES256"}, {"alg": "ES256", "payload": {"cert:": ["age"]}}):
         cert, _job = _issue(tmp_path, body)
-        assert "is-this-you" not in cert
         assert "alg" not in cert
         assert KEY_ALGORITHM == "ES256"
 
@@ -116,38 +110,98 @@ def test_alg_absent_or_es256_is_stripped(tmp_path):
 def test_other_alg_is_rejected(tmp_path):
     for alg in ("RS256", "es256", "ecdsa-p256", "", None, 256, True):
         with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, {"is-this-you": {"alg": alg}, "cert:": ["age"]})
+            _issue(tmp_path, {"alg": alg, "payload": {"cert:": ["age"]}})
         assert caught.value.status == 400
         assert caught.value.error == "unsupported_alg"
 
 
-def test_payload_passes_through_untouched(tmp_path):
-    cert, _job = _issue(
-        tmp_path,
+def test_unknown_top_level_key_is_rejected(tmp_path):
+    for body in (
+        {
+            "cert:": ["age"]
+        },
+        {
+            "hours": 30
+        },
+        {
+            "expiry": _NOW + 10
+        },
         {
             "is-this-you": {
-                "lifetime": 30
-            },
-            "cert:": "age",
-            "permit:": ["shop.example", "*"],
-            "note": {
-                "n": 1
-            },
+                "alg": "ES256"
+            }
         },
-    )
-    assert cert["cert:"] == "age"
-    assert cert["permit:"] == ["shop.example", "*"]
-    assert cert["note"] == {"n": 1}
-    assert "is-this-you" not in cert
+        {
+            "payload": {},
+            "note": "no"
+        },
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, body)
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
+
+
+def test_lifetime_range(tmp_path):
+    cert, _job = _issue(tmp_path, {"lifetime": 1, "payload": {"cert:": ["age"]}})
+    assert cert["expiry"] == _NOW + 1
+    assert "lifetime" not in cert
+
+    cert, _job = _issue(tmp_path, {"lifetime": 1000})
+    assert cert["expiry"] == _NOW + 1000
+    assert "payload" not in cert
+
+    for bad in (0, 1001, True, 10.5, "90"):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"lifetime": bad})
+        assert caught.value.status == 400
+        assert caught.value.error == "lifetime_out_of_range"
+
+
+def test_contract_end_caps_expiry(tmp_path):
+    later = _NOW + 1000
+    cert, job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": later, "cert:": ["age"]}})
+    assert cert["expiry"] == _NOW + 30
+    assert cert["payload"]["until"] == later
+    assert decode_job(Path("job"), job).expires_at == cert["expiry"]
+
+    sooner = _NOW + 10
+    cert, job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": sooner}})
+    assert cert["expiry"] == sooner
+    assert cert["payload"]["until"] == sooner
+    assert decode_job(Path("job"), job).expires_at == sooner
+
+    exact = _NOW + 30
+    cert, _job = _issue(tmp_path, {"lifetime": 30, "payload": {"until": exact}})
+    assert cert["expiry"] == exact
+
+    for ended in (_NOW, _NOW - 5):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"lifetime": 30, "payload": {"until": ended}})
+        assert caught.value.status == 400
+        assert caught.value.error == "contract_expired"
+
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, {"payload": {"until": "soon"}})
+    assert caught.value.status == 400
+    assert caught.value.error == "bad_request"
+
+
+def test_payload_must_be_an_object(tmp_path):
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, {"payload": ["age"]})
+    assert caught.value.status == 400
+    assert caught.value.error == "bad_request"
 
 
 def test_tamper_fails(tmp_path):
-    cert, job = _issue(tmp_path, {"is-this-you": {"lifetime": 30}, "cert:": ["age"]})
+    cert, job = _issue(tmp_path, {"payload": {"cert:": ["age"]}})
     raw = base64.b64decode(cert["sig"])
     signed = dict(cert)
     signed.pop("sig")
-    signed["cert:"] = ["id"]
-    public_key = _public_key_from_job(job, cert["pubkey"])
+    signed["payload"] = dict(signed["payload"])
+    signed["payload"]["cert:"] = ["id"]
+    public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
     der = encode_dss_signature(
         int.from_bytes(raw[:32], "big"),
         int.from_bytes(raw[32:], "big"),
@@ -159,34 +213,9 @@ def test_tamper_fails(tmp_path):
     raise AssertionError("tampered cert verified")
 
 
-def test_client_cannot_set_issuer_fields(tmp_path):
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"cert:": ["age"], "pubkey": "nope.example.com"})
-    assert caught.value.status == 400
-    assert caught.value.error == "bad_request"
-
-
-def test_options_object_must_be_an_object(tmp_path):
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"is-this-you": ["ES256"], "cert:": ["age"]})
-    assert caught.value.status == 400
-    assert caught.value.error == "bad_request"
-
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"is-this-you": {"hours": 1}, "cert:": ["age"]})
-    assert caught.value.error == "bad_request"
-    assert "hours" in caught.value.message
-
-
-def test_empty_claims_are_refused(tmp_path):
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"is-this-you": {"lifetime": 10, "alg": "ES256"}})
-    assert caught.value.status == 400
-    assert caught.value.error == "bad_request"
-
-
-def _public_key_from_job(job: bytes, pubkey: str):
+def _public_key_from_job(job: bytes, pubkey: str, until: int):
     decoded = decode_job(Path("job"), job)
+    assert decoded.expires_at == until
     item = decoded.document["rrsets"][0]
     assert item["type"] == "TXT"
     assert item["ttl"] == KEY_TTL

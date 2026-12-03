@@ -11,10 +11,11 @@ from tests.helpers import settings
 def test_magic_and_compact_sorted_json(tmp_path):
     _cert, job = issue_cert(
         {
-            "is-this-you": {
-                "lifetime": 15
+            "lifetime": 15,
+            "payload": {
+                "cert:": ["age"],
+                "until": 1_790_000_000,
             },
-            "cert:": ["age"],
         },
         settings(tmp_path),
         now=1_700_000_000,

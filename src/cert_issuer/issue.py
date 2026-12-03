@@ -14,19 +14,15 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from cert_issuer.config import MIN_LIFETIME, SOA_TTL, Settings
+from cert_issuer.config import SOA_TTL, Settings
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import KEY_ALGORITHM, KEY_TTL, public_key_txt
 from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
-# Issuer options live here so they cannot collide with the client's claims.
-# The whole object is removed before signing.
-_OPTIONS = "is-this-you"
-_OPTION_FIELDS = frozenset({"alg", "lifetime"})
-# The issuer sets these. A client must not send them.
-_RESERVED = frozenset({"pubkey", "issuer", "api", "start", "expiry", "reqid", "sig"})
+# Client claims belong in payload. These are the only other request fields.
+_TOP_LEVEL = frozenset({"payload", "alg", "lifetime"})
 
 
 class IssueError(Exception):
@@ -44,21 +40,17 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
 
     if not isinstance(body, dict):
         raise IssueError(400, "bad_request", "JSON body must be an object")
-    options = _options(body)
-    _check_alg(options)
-    lifetime = _lifetime(options, settings)
-    # Everything except the options object is the client's payload, unchanged.
-    claims = {key: value for key, value in body.items() if key != _OPTIONS}
-    for key in claims:
-        if key in _RESERVED:
-            raise IssueError(400, "bad_request", f"{key} is set by the issuer")
-    if not claims:
-        raise IssueError(400, "bad_request", "request has no claims to sign")
-
+    unknown = sorted(key for key in body if key not in _TOP_LEVEL)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    _check_alg(body)
     start = int(time.time()) if now is None else int(now)
     if start < 0 or start > 0xFFFFFFFF:
         raise IssueError(500, "clock", "server clock is outside the id range")
-    expiry = start + lifetime
+    payload = _payload(body)
+    lifetime = _lifetime(body, settings)
+    expiry = _expiry(start, lifetime, payload)
+
     private_key = ec.generate_private_key(ec.SECP256R1())
     try:
         key_label = generate(settings.server_id, start)
@@ -72,7 +64,8 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
             "expiry": expiry,
             "reqid": reqid,
         }
-        signed.update(claims)
+        if payload is not None:
+            signed["payload"] = payload
         signature = _sign(private_key, canonicalize(signed))
         rdata = public_key_txt(private_key.public_key())
     finally:
@@ -84,39 +77,56 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     return signed, job
 
 
-def _options(body: dict) -> dict:
-    if _OPTIONS not in body:
-        return {}
-    options = body[_OPTIONS]
-    if not isinstance(options, dict):
-        raise IssueError(400, "bad_request", "is-this-you must be an object")
-    unknown = sorted(key for key in options if key not in _OPTION_FIELDS)
-    if unknown:
-        names = ", ".join(unknown)
-        raise IssueError(400, "bad_request", f"unknown issuer option: {names}")
-    return options
-
-
-def _check_alg(options: dict) -> None:
-    if "alg" not in options:
+def _check_alg(body: dict) -> None:
+    if "alg" not in body:
         return
-    if options["alg"] != KEY_ALGORITHM:
+    if body["alg"] != KEY_ALGORITHM:
         raise IssueError(400, "unsupported_alg", f"alg must be {KEY_ALGORITHM}")
 
 
-def _lifetime(options: dict, settings: Settings) -> int:
-    if "lifetime" not in options:
+def _lifetime(body: dict, settings: Settings) -> int:
+    if "lifetime" not in body:
         return settings.default_lifetime
-    value = options["lifetime"]
+    value = body["lifetime"]
     if isinstance(value, bool) or not isinstance(value, int):
-        raise IssueError(400, "bad_request", "lifetime must be a whole number of seconds")
-    if value < MIN_LIFETIME or value > settings.max_lifetime:
+        raise IssueError(400, "lifetime_out_of_range", "lifetime must be a whole number of seconds")
+    if value < settings.min_lifetime or value > settings.max_lifetime:
         raise IssueError(
             400,
-            "bad_request",
-            f"lifetime must be from {MIN_LIFETIME} to {settings.max_lifetime} seconds",
+            "lifetime_out_of_range",
+            f"lifetime must be from {settings.min_lifetime} to {settings.max_lifetime} seconds",
         )
     return value
+
+
+def _expiry(start: int, lifetime: int, payload: dict | None) -> int:
+    """Cert end is start plus lifetime, and not after a contract end.
+
+    ``payload.until`` is left as the client sent it. It only limits expiry.
+    """
+
+    expiry = start + lifetime
+    if payload is None or "until" not in payload:
+        return expiry
+    until = payload["until"]
+    if isinstance(until, bool) or not isinstance(until, int):
+        raise IssueError(400, "bad_request", "payload.until must be a whole number of Unix seconds")
+    if until <= start:
+        raise IssueError(400, "contract_expired", "payload.until must be after start")
+    if until < expiry:
+        return until
+    return expiry
+
+
+def _payload(body: dict) -> dict | None:
+    """Return a copy of the client payload, or None when it was omitted."""
+
+    if "payload" not in body:
+        return None
+    supplied = body["payload"]
+    if not isinstance(supplied, dict):
+        raise IssueError(400, "bad_request", "payload must be an object")
+    return dict(supplied)
 
 
 def _sign(private_key, data: bytes) -> str:
