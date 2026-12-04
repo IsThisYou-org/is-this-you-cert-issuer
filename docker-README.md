@@ -28,10 +28,10 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 TXT at the `pubkey` in the response. Two strings:
 
 ```
-"ES256" "<base64 SubjectPublicKeyInfo DER>"
+"ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`sig` in the JSON is standard base64 of raw `r || s` (32 + 32 bytes).
+`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
 
 ## Config
 

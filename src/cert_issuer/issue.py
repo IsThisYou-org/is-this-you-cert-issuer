@@ -10,14 +10,13 @@ import base64
 import time
 
 import dns.rdatatype
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from cert_issuer.config import SOA_TTL, Settings
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
-from cert_issuer.record import KEY_ALGORITHM, KEY_TTL, public_key_txt
+from cert_issuer.record import ALGORITHMS, ISSUER_ALG, KEY_TTL, public_key_txt
 from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
@@ -54,7 +53,7 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     lifetime = _lifetime(body, settings)
     expiry = _expiry(start, lifetime, payload)
 
-    private_key = ec.generate_private_key(ec.SECP256R1())
+    private_key = ec.generate_private_key(ISSUER_ALG.curve)
     try:
         key_label = generate(settings.server_id, start)
         reqid = generate(settings.server_id, start)
@@ -83,8 +82,9 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
 def _check_alg(body: dict) -> None:
     if "alg" not in body:
         return
-    if body["alg"] != KEY_ALGORITHM:
-        raise IssueError(400, "unsupported_alg", f"alg must be {KEY_ALGORITHM}")
+    if body["alg"] not in ALGORITHMS:
+        names = ", ".join(sorted(ALGORITHMS))
+        raise IssueError(400, "unsupported_alg", f"alg must be one of {names}")
 
 
 def _lifetime(body: dict, settings: Settings) -> int:
@@ -139,11 +139,12 @@ def _payload(body: dict) -> dict | None:
 
 
 def _sign(private_key, data: bytes) -> str:
-    """Standard base64 of raw ``r || s`` (32 bytes each). Not DER, not base64url."""
+    """Standard base64 of raw ``r || s``. Not DER, not base64url."""
 
-    der_sig = private_key.sign(data, ec.ECDSA(hashes.SHA256()))
+    der_sig = private_key.sign(data, ec.ECDSA(ISSUER_ALG.hash()))
     part_r, part_s = decode_dss_signature(der_sig)
-    raw = part_r.to_bytes(32, "big") + part_s.to_bytes(32, "big")
+    width = ISSUER_ALG.size
+    raw = part_r.to_bytes(width, "big") + part_s.to_bytes(width, "big")
     return base64.b64encode(raw).decode("ascii")
 
 

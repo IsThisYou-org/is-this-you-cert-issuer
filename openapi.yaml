@@ -15,17 +15,19 @@ info:
     (RFC 8785).
 
     `sig` is standard base64 (RFC 4648 section 4, with `=` padding)
-    of the raw signature `r || s`. Each of `r` and `s` is 32 bytes,
-    big-endian. That is the JWS ES256 signature encoding (RFC 7518).
+    of the raw signature `r || s`. Each of `r` and `s` is 48 bytes,
+    big-endian. That is the JWS ES384 signature encoding (RFC 7518).
     It is not DER. It is not base64url.
 
     The public key is published as one TXT record with two
-    character-strings. The first is the JOSE name `ES256`. The second
+    character-strings. The first is the JOSE name `ES384`. The second
     is standard base64 of the SubjectPublicKeyInfo DER:
 
-        "ES256" "<base64 SubjectPublicKeyInfo DER>"
+        "ES384" "<base64 SubjectPublicKeyInfo DER>"
 
-    The name `ES256` lives in one code constant, `KEY_ALGORITHM`.
+    The issuer always signs with ES384. A request `alg` may be
+    `ES384` or `ES256` (phone hardware keys). Both live in the
+    `ALGORITHMS` table in `src/cert_issuer/record.py`.
 
 servers:
   - url: http://127.0.0.1:8080
@@ -55,7 +57,7 @@ paths:
               age:
                 summary: Age cert for one hour
                 value:
-                  alg: ES256
+                  alg: ES384
                   lifetime: 3600
                   payload:
                     "cert:": ["age"]
@@ -81,10 +83,10 @@ paths:
                 $ref: "#/components/schemas/Error"
               examples:
                 unsupportedAlg:
-                  summary: alg is not ES256
+                  summary: alg is not ES256 or ES384
                   value:
                     error: unsupported_alg
-                    message: alg must be ES256
+                    message: alg must be one of ES256, ES384
                 lifetime:
                   summary: lifetime is outside the configured range
                   value:
@@ -128,15 +130,17 @@ components:
       description: |
         `payload` is copied into the cert unchanged.
         `payload.until` is a contract end when the client sends one.
-        The issuer does not read it.
+        The issuer does not change that value. It can cap `expiry`.
       properties:
         alg:
           type: string
           description: |
-            Optional. Absent or `ES256` is accepted.
+            Optional. The client key's algorithm.
+            Absent, `ES384`, or `ES256` is accepted.
+            `ES256` is for a key held in phone hardware.
             Any other value is rejected with error `unsupported_alg`.
             Not copied into the cert.
-          examples: ["ES256"]
+          examples: ["ES384", "ES256"]
         lifetime:
           type: integer
           minimum: 1
@@ -199,8 +203,8 @@ components:
           type: string
           pattern: "^[A-Za-z0-9+/]+=*$"
           description: |
-            Standard base64 of raw `r || s` (32 bytes + 32 bytes).
-            P-256 with SHA-256. Not DER. Not base64url.
+            Standard base64 of raw `r || s` (48 bytes + 48 bytes).
+            P-384 with SHA-384. Not DER. Not base64url.
       additionalProperties: false
 
     Payload:
@@ -225,7 +229,7 @@ components:
         error:
           type: string
           description: |
-            `unsupported_alg` when `alg` is set and is not `ES256`.
+            `unsupported_alg` when `alg` is set and is not `ES256` or `ES384`.
             `lifetime_out_of_range` when `lifetime` is outside the configured range.
             `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
             `contract_expired` when `payload.until` is not after `start`.

@@ -48,12 +48,16 @@ def main() -> None:
         _run()
         http_port, dns_port = _ports()
         _wait_health(http_port)
-        cert = _post(http_port)
-        _check_cert_shape(cert)
-        strings = _wait_txt(dns_port, cert["pubkey"])
-        _check_dig(dns_port, cert["pubkey"])
-        _verify(cert, strings)
-        _wait_gone(dns_port, cert["pubkey"], cert["expiry"])
+        certs = []
+        for alg in ("ES384", "ES256"):
+            cert = _post(http_port, alg)
+            _check_cert_shape(cert)
+            strings = _wait_txt(dns_port, cert["pubkey"])
+            _check_dig(dns_port, cert["pubkey"])
+            _verify(cert, strings)
+            certs.append(cert)
+        for cert in certs:
+            _wait_gone(dns_port, cert["pubkey"], cert["expiry"])
     except Exception:
         logs = _logs()
         raise
@@ -121,9 +125,9 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
-def _post(port: int) -> dict:
+def _post(port: int, alg: str) -> dict:
     payload = {
-        "alg": "ES256",
+        "alg": alg,
         "lifetime": LIFETIME,
         "payload": {
             "cert:": ["age"],
@@ -207,27 +211,29 @@ def _check_dig(port: int, owner: str) -> None:
          str(port), owner, "TXT"],
         text=True,
     )
-    if "ES256" not in text:
-        raise SystemExit(f"dig did not show ES256:\n{text}")
+    if "ES384" not in text:
+        raise SystemExit(f"dig did not show ES384:\n{text}")
     print(text)
 
 
 def _verify(cert: dict, strings: list[str]) -> None:
-    if strings[0] != "ES256":
+    if strings[0] != "ES384":
         raise SystemExit(f"TXT algorithm is {strings[0]!r}")
     if len(strings) != 2:
         raise SystemExit(f"TXT should be two strings, got {strings!r}")
     public_key = load_der_public_key(base64.b64decode(strings[1], validate=True))
+    if public_key.curve.name != "secp384r1":
+        raise SystemExit(f"published key is {public_key.curve.name}")
     signed = dict(cert)
     signature = base64.b64decode(signed.pop("sig"), validate=True)
-    if len(signature) != 64:
-        raise SystemExit(f"sig decoded to {len(signature)} bytes, want 64")
+    if len(signature) != 96:
+        raise SystemExit(f"sig decoded to {len(signature)} bytes, want 96")
     der = encode_dss_signature(
-        int.from_bytes(signature[:32], "big"),
-        int.from_bytes(signature[32:], "big"),
+        int.from_bytes(signature[:48], "big"),
+        int.from_bytes(signature[48:], "big"),
     )
     try:
-        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
+        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
     except InvalidSignature as exc:
         raise SystemExit("signature did not verify against the TXT key") from exc
 

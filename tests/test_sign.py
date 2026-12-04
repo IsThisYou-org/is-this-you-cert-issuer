@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
-from cert_issuer.record import KEY_ALGORITHM, KEY_TTL
+from cert_issuer.record import ISSUER_ALG, KEY_TTL
 from cert_issuer.spool import decode_job
 from tests.helpers import settings
 
@@ -53,16 +53,18 @@ def test_round_trip_and_record(tmp_path):
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
-    assert len(raw) == 64
+    assert len(raw) == ISSUER_ALG.size * 2
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
     public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
+    assert public_key.curve.name == "secp384r1"
+    width = ISSUER_ALG.size
     der = encode_dss_signature(
-        int.from_bytes(raw[:32], "big"),
-        int.from_bytes(raw[32:], "big"),
+        int.from_bytes(raw[:width], "big"),
+        int.from_bytes(raw[width:], "big"),
     )
-    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
+    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
 
 
 def test_expiry_is_the_server_default(tmp_path):
@@ -99,10 +101,10 @@ def test_payload_is_copied_unchanged(tmp_path):
 
 
 def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
-    for body in ({}, {"alg": "ES256"}, {"alg": "ES256", "payload": {"cert:": ["age"]}}):
+    for body in ({}, {"alg": "ES256"}, {"alg": "ES384"}, {"alg": "ES384", "payload": {"cert:": ["age"]}}):
         cert, _job = _issue(tmp_path, body)
         assert "alg" not in cert
-        assert KEY_ALGORITHM == "ES256"
+        assert ISSUER_ALG.name == "ES384"
 
 
 def test_other_alg_is_rejected(tmp_path):
@@ -215,12 +217,13 @@ def test_tamper_fails(tmp_path):
     signed["payload"] = dict(signed["payload"])
     signed["payload"]["cert:"] = ["id"]
     public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
+    width = ISSUER_ALG.size
     der = encode_dss_signature(
-        int.from_bytes(raw[:32], "big"),
-        int.from_bytes(raw[32:], "big"),
+        int.from_bytes(raw[:width], "big"),
+        int.from_bytes(raw[width:], "big"),
     )
     try:
-        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
+        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
     except Exception:
         return
     raise AssertionError("tampered cert verified")
@@ -236,6 +239,6 @@ def _public_key_from_job(job: bytes, pubkey: str, until: int):
     wire = base64.b64decode(item["wire"][0])
     rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
     strings = [part.decode("ascii") for part in rdata.strings]
-    assert strings == [KEY_ALGORITHM, strings[1]]
-    assert strings[0] == "ES256"
+    assert strings == [ISSUER_ALG.name, strings[1]]
+    assert strings[0] == "ES384"
     return load_der_public_key(base64.b64decode(strings[1], validate=True))

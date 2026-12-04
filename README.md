@@ -23,7 +23,7 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | Field | Required | What happens |
 | --- | --- | --- |
 | `payload` | no | The client's data. Copied into the cert unchanged. |
-| `alg` | no | Absent or `ES256` is accepted. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
+| `alg` | no | The client key's algorithm. Absent, `ES384`, or `ES256` is accepted. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
 | `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
 
 `payload.until` is the contract end, if the client sends one. The issuer does not change that value.
@@ -45,7 +45,7 @@ Usual fields inside `payload`:
 | `until` | Contract end, Unix seconds. Plain client data. |
 
 ```json
-{"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"],"until":1790000000}}
+{"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}
 ```
 
 ### Response
@@ -71,7 +71,7 @@ JSON: `{"error": "...", "message": "..."}`
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `unsupported_alg` | `alg` is set and is not `ES256`. |
+| 400 | `unsupported_alg` | `alg` is set and is not `ES256` or `ES384`. |
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
 | 400 | `lifetime_too_short_for_contract` | `payload.until` is set and `lifetime` is under one week. |
 | 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
@@ -88,11 +88,11 @@ JSON: `{"error": "...", "message": "..."}`
 
 `sig` is standard base64 (with `=` padding), not base64url.
 
-The decoded bytes are raw `r || s`. `r` is 32 bytes. `s` is 32 bytes. Both are big-endian.
+The decoded bytes are raw `r || s`. `r` is 48 bytes. `s` is 48 bytes. Both are big-endian.
 
-That is the JWS ES256 encoding (RFC 7518). It is not DER.
+That is the JWS ES384 encoding (RFC 7518). It is not DER.
 
-The curve is P-256. The hash is SHA-256. That is fixed.
+The issuer curve is P-384. The hash is SHA-384. That is fixed. A phone-held client key may still be P-256.
 
 ## DNS record
 
@@ -101,14 +101,14 @@ One TXT record at `pubkey`.
 Two character-strings:
 
 ```
-"ES256" "<base64 SubjectPublicKeyInfo DER>"
+"ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`ES256` is the JOSE name (RFC 7518).
+`ES384` is the JOSE name (RFC 7518).
 
 The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not the raw point. It is not base64url.
 
-The name `ES256` is the constant `KEY_ALGORITHM` in `src/cert_issuer/record.py`. Change it there if the label must change. The signature bytes stay raw `r || s`.
+The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
 
 TTL is 60 seconds. That is fixed.
 
@@ -161,7 +161,7 @@ Then:
 dig TXT <pubkey> @127.0.0.1
 ```
 
-You should see `"ES256"` and the base64 key.
+You should see `"ES384"` and the base64 key.
 
 ## Config
 
@@ -181,7 +181,8 @@ These are fixed in code:
 
 * HTTP port 8080
 * DNS port 53
-* Algorithm `ES256`, P-256, SHA-256
+* Issuer signature `ES384`, P-384, SHA-384
+* Accepted client `alg` values `ES256` and `ES384`
 * TXT TTL 60 seconds
 * Body limit 8192 bytes
 

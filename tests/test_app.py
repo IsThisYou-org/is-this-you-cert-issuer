@@ -3,7 +3,7 @@
 import base64
 
 from cert_issuer.app import create_app
-from cert_issuer.record import KEY_ALGORITHM
+from cert_issuer.record import ISSUER_ALG
 from cert_issuer.spool import pending
 from tests.helpers import settings
 
@@ -18,7 +18,7 @@ def test_issue_over_http(tmp_path):
     response = client.post(
         "/v1/certs",
         json={
-            "alg": KEY_ALGORITHM,
+            "alg": "ES256",
             "lifetime": 120,
             "payload": {
                 "cert:": ["age"],
@@ -34,7 +34,7 @@ def test_issue_over_http(tmp_path):
     assert "alg" not in cert
     assert "until" not in cert
     assert cert["payload"]["permit:"] == ["shop.example"]
-    assert len(base64.b64decode(cert["sig"])) == 64
+    assert len(base64.b64decode(cert["sig"])) == ISSUER_ALG.size * 2
     assert len(pending(app.config["settings"].spool_dir)) == 1
 
 
