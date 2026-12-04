@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from cert_issuer.issue import api_url  # noqa: E402
+from cert_issuer.issue import api_url, full_key_name  # noqa: E402
 from cert_issuer.jcs import canonicalize  # noqa: E402
 from cert_issuer.names import verify  # noqa: E402
 
@@ -57,12 +57,13 @@ def main() -> None:
         for alg, api in posts:
             cert = _post(http_port, alg, api)
             _check_cert_shape(cert, api)
-            strings = _wait_txt(dns_port, cert["pubkey"])
-            _check_dig(dns_port, cert["pubkey"])
+            full = full_key_name(cert["pubkey"], cert["issuer"])
+            strings = _wait_txt(dns_port, full)
+            _check_dig(dns_port, full)
             _verify(cert, strings)
-            certs.append(cert)
-        for cert in certs:
-            _wait_gone(dns_port, cert["pubkey"], cert["expiry"])
+            certs.append((cert, full))
+        for cert, full in certs:
+            _wait_gone(dns_port, full, cert["expiry"])
     except Exception:
         logs = _logs()
         raise
@@ -162,18 +163,19 @@ def _post(port: int, alg: str, api: str | None) -> dict:
 def _check_cert_shape(cert: dict, api: str | None) -> None:
     if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert:
         raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
-    expected = f"https://api.{ISSUER}" if api is None else api
+    expected = "api" if api is None else api
     if cert.get("issuer") != ISSUER or cert["api"] != expected:
         raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
-    if api_url(cert["api"]) != f"https://api.{ISSUER}":
-        raise SystemExit(f"api URL was not https: {api_url(cert['api'])}")
+    if api_url(cert["api"], ISSUER) != f"https://api.{ISSUER}":
+        raise SystemExit(f"api URL was not https: {api_url(cert['api'], ISSUER)}")
     if cert["expiry"] - cert["start"] != LIFETIME:
         raise SystemExit("lifetime was not applied to expiry")
     if cert["payload"].get("cert:") != ["age"] or "until" in cert["payload"]:
         raise SystemExit("payload was not copied")
+    full = full_key_name(cert["pubkey"], cert["issuer"])
     label, dot, rest = cert["pubkey"].partition(".")
-    if dot != "." or rest != SERVER_ID:
-        raise SystemExit(f"pubkey is not under the server id: {cert['pubkey']}")
+    if dot != "." or rest != "iss1" or full != f"{label}.{SERVER_ID}":
+        raise SystemExit(f"pubkey is not relative to the issuer: {cert['pubkey']} -> {full}")
     if not verify(label, SERVER_ID, cert["start"]):
         raise SystemExit("key label does not match server id and start")
 

@@ -57,7 +57,8 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     private_key = ec.generate_private_key(ISSUER_ALG.curve)
     try:
         key_label = generate(settings.server_id, start)
-        pubkey = f"{key_label}.{settings.server_id}"
+        full_name = f"{key_label}.{settings.server_id}"
+        pubkey = full_name[:-(len(settings.issuer) + 1)]
         signed = {
             "pubkey": pubkey,
             "issuer": settings.issuer,
@@ -74,34 +75,52 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
         del private_key
 
     signed["sig"] = signature
-    job = _job(settings, pubkey, rdata, start, expiry)
+    job = _job(settings, full_name, rdata, start, expiry)
     return signed, job
 
 
-def api_url(api: str) -> str:
-    """URL for a cert ``api``. A missing scheme means ``https://``.
+def full_key_name(pubkey: str, issuer: str) -> str:
+    """DNS name of the key. ``pubkey`` is always relative to ``issuer``."""
 
-    The signed cert keeps the client's string. Call this only when a
-    URL is needed.
+    return f"{pubkey}.{issuer}"
+
+
+def api_url(api: str, issuer: str) -> str:
+    """URL for a cert ``api``.
+
+    No scheme means ``https://``. A host with no dot is a label under
+    ``issuer``. The signed cert keeps the client's string. Call this
+    only when a URL is needed.
     """
 
-    if "://" in api:
-        return api
-    return _HTTPS + api
+    host = _api_host(api)
+    if host.endswith("."):
+        raise ValueError("api must not end with a dot")
+    if "." not in host:
+        host = f"{host}.{issuer}"
+    return _HTTPS + host
 
 
 def _cert_api(body: dict, settings: Settings) -> str:
     """The ``api`` string that is signed.
 
     A client value is copied unchanged. When the client omits it, the
-    issuer writes ``https://api.`` plus its own domain.
+    issuer writes the label ``api``.
     """
 
     if "api" not in body:
         return settings.api
     value = body["api"]
+    if isinstance(value, str) and _api_host(value).endswith("."):
+        raise IssueError(400, "trailing_dot", "api must not end with a dot")
     if not isinstance(value, str) or not _api_acceptable(value):
-        raise IssueError(400, "bad_request", "api must be a host or an https URL")
+        raise IssueError(400, "bad_request", "api must be a label or a host")
+    return value
+
+
+def _api_host(value: str) -> str:
+    if value.startswith(_HTTPS):
+        return value[len(_HTTPS):]
     return value
 
 

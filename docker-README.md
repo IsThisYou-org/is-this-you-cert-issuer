@@ -25,7 +25,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 
 ## Record
 
-TXT at the `pubkey` in the response. Two strings:
+TXT at `pubkey` + `.` + `issuer`. `pubkey` is relative to `issuer`. If `SERVER_ID` equals `ISSUER`, `pubkey` is only the 4×8 id. Two strings:
 
 ```
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
@@ -38,7 +38,7 @@ TXT at the `pubkey` in the response. Two strings:
 | Variable | Default |
 | --- | --- |
 | `ISSUER` | `example.com` |
-| `SERVER_ID` | same as `ISSUER` |
+| `SERVER_ID` | same as `ISSUER`. Must be `ISSUER` or a subdomain of it. |
 | `MIN_LIFETIME` | `60` |
 | `MAX_LIFETIME` | `7776000` (90 days) |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) |

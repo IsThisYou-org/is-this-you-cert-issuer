@@ -25,7 +25,7 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | `payload` | no | The client's data. Copied into the cert unchanged. |
 | `alg` | no | The client key's algorithm. Absent, `ES384`, or `ES256` is accepted. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
 | `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
-| `api` | no | Endpoint the app uses to refresh the cert. A host, or `https://` plus that host. Copied into the cert unchanged. If omitted, the issuer writes `https://api.` plus `issuer`. |
+| `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
 
 `payload.until` is the contract end, if the client sends one. The issuer does not change that value.
 
@@ -63,9 +63,9 @@ HTTP 201. JSON object.
 
 | Field | Meaning |
 | --- | --- |
-| `pubkey` | Full DNS name of this cert's key. No trailing dot. |
+| `pubkey` | Key name, relative to `issuer`. The full DNS name is `pubkey` + `.` + `issuer`. |
 | `issuer` | Domain this issuer controls. |
-| `api` | Endpoint the app goes to when it needs the cert refreshed. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `https://api.` plus `issuer` when you omitted it. |
+| `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `api` when you omitted it. |
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`. |
 | `payload` | Your payload, unchanged. Omitted when you did not send one. |
@@ -83,6 +83,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
 | 400 | `lifetime_too_short_for_contract` | `payload.until` is set and `lifetime` is under one week. |
 | 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
+| 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `bad_request` | Bad JSON, an unknown top-level field, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 
@@ -104,7 +105,7 @@ The issuer curve is P-384. The hash is SHA-384. That is fixed. A phone-held clie
 
 ## DNS record
 
-One TXT record at `pubkey`.
+One TXT record at the full key name, `pubkey` + `.` + `issuer`.
 
 Two character-strings:
 
@@ -132,15 +133,23 @@ Four blocks of eight. Hyphens between the blocks. The random part is the whole i
 dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
 ```
 
-The server id is the key's full DNS name minus the first label.
+`pubkey` is always relative to `issuer`. There is no absolute form, so a key can only live under the issuer's domain. A verifier builds the DNS name by joining them with a dot.
+
+```
+pubkey <4x8>.iss1
+issuer example.com
+full name <4x8>.iss1.example.com
+```
+
+If `SERVER_ID` is the same as `ISSUER`, `pubkey` is only the 4×8 id. The full name is still `pubkey` + `.` + `issuer`.
+
+The server id is that full name minus the first label.
 
 ```
 <4x8>.iss1.example.com   →   server id iss1.example.com
 ```
 
-Each server owns its own sub-domain, so many servers can sit behind nginx.
-
-`pubkey` in the cert is the full DNS name to query.
+Each server owns its own sub-domain, so many servers can sit behind nginx. `SERVER_ID` must be `ISSUER` or a subdomain of it. Anything else fails setup and the container sleeps 1000.
 
 ## Run
 
@@ -166,7 +175,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 Then:
 
 ```
-dig TXT <pubkey> @127.0.0.1
+dig TXT <pubkey>.<issuer> @127.0.0.1
 ```
 
 You should see `"ES384"` and the base64 key.
@@ -175,8 +184,8 @@ You should see `"ES384"` and the base64 key.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ISSUER` | `example.com` | Domain in the cert. When the request omits `api`, the cert `api` is `https://api.` plus this. |
-| `SERVER_ID` | same as `ISSUER` | Zone this process owns. Keys are `<4x8>.<SERVER_ID>`. |
+| `ISSUER` | `example.com` | Domain in the cert. `pubkey` is relative to this. When the request omits `api`, the cert `api` is the label `api`. |
+| `SERVER_ID` | same as `ISSUER` | Zone this process owns. Must be `ISSUER` or a subdomain of it. The DNS name is `<4x8>.<SERVER_ID>`. |
 | `MIN_LIFETIME` | `60` | Shortest `lifetime`, in seconds. Short enough for a login challenge. |
 | `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |

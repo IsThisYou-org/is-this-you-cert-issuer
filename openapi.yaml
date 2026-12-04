@@ -41,7 +41,9 @@ paths:
       description: |
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
-        they sent one, otherwise `https://api.` plus the issuer domain.
+        they sent one, otherwise the label `api`.
+        `pubkey` is relative to `issuer`. The DNS name is those two
+        fields joined with a dot.
         Client data is only the `payload` object, copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         If `payload.until` is present, `expiry` is the earlier of
@@ -161,11 +163,13 @@ components:
         api:
           type: string
           description: |
-            Optional refresh endpoint. A host, or `https://` plus that host.
-            No path. Copied into the cert unchanged.
-            If omitted, the cert `api` is `https://api.` plus the issuer domain.
-            A missing scheme means `https://` when a URL is built from the value.
-          examples: ["api.example.com", "https://api.example.com"]
+            Optional refresh endpoint. Copied into the cert unchanged.
+            No dot means a label under `issuer` (`api` means the host `api` plus `.` plus the issuer).
+            A dot means a full host. No path.
+            If omitted, the cert `api` is `api`.
+            A missing scheme means `https://` when a URL is built.
+            A value that ends with a dot is `trailing_dot`.
+          examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
 
@@ -175,14 +179,17 @@ components:
       description: |
         Every field except `sig` is inside the signed object.
         Verify by removing `sig`, canonicalising the rest with JCS,
-        and checking `sig` with the key from the TXT record at `pubkey`.
+        and checking `sig` with the key from the TXT record at
+        `pubkey` + `.` + `issuer`.
       properties:
         pubkey:
           type: string
           description: |
-            Full DNS name of the single-use key, with no trailing dot.
-            Shape: `<4x8 id>.<server id>`. Query this name for the TXT.
-          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1.example.com"]
+            Key name, relative to `issuer`.
+            Shape: `<4x8 id>.<server label>`, or only the `<4x8 id>` when
+            the server zone is the issuer domain.
+            The DNS name to query is `pubkey` + `.` + `issuer`.
+          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1"]
         issuer:
           type: string
           description: Domain the issuer controls.
@@ -191,11 +198,10 @@ components:
           type: string
           description: |
             Endpoint the app goes to when it needs the cert refreshed.
-            A host, or `https://` plus that host. No path.
-            If the scheme is missing, `https://` is implied when a URL is built.
-            The signed value is the client's string, or `https://api.` plus
-            the issuer domain when the client omitted `api`.
-          examples: ["https://api.example.com", "api.example.com"]
+            No dot means a label under `issuer`. A dot means a full host.
+            No path. If the scheme is missing, `https://` is implied when a URL is built.
+            The signed value is the client's string, or `api` when the client omitted it.
+          examples: ["api", "https://api.example.com"]
         start:
           type: integer
           description: Unix time, seconds, when the cert was signed.
@@ -242,6 +248,7 @@ components:
             `lifetime_out_of_range` when `lifetime` is outside the configured range.
             `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
             `contract_expired` when `payload.until` is not after `start`.
+            `trailing_dot` when `api` ends with a dot.
             `bad_request` for other refusals.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["unsupported_alg"]
