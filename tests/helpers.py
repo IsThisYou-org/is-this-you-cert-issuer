@@ -8,7 +8,7 @@ from cert_issuer.config import Settings
 def settings(tmp_path, **overrides) -> Settings:
     values = {
         "issuer": "example.com",
-        "server_id": "iss1.example.com",
+        "server_id": "iss1",
         "min_lifetime": 1,
         "max_lifetime": 1000,
         "default_lifetime": 60,

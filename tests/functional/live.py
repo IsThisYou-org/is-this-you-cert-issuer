@@ -38,7 +38,8 @@ from cert_issuer.names import verify  # noqa: E402
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
 ISSUER = "example.com"
-SERVER_ID = "iss1.example.com"
+SERVER_ID = "iss1"
+ZONE = f"{SERVER_ID}.{ISSUER}"
 LIFETIME = 25
 
 
@@ -174,9 +175,9 @@ def _check_cert_shape(cert: dict, api: str | None) -> None:
         raise SystemExit("payload was not copied")
     full = full_key_name(cert["pubkey"], cert["issuer"])
     label, dot, rest = cert["pubkey"].partition(".")
-    if dot != "." or rest != "iss1" or full != f"{label}.{SERVER_ID}":
-        raise SystemExit(f"pubkey is not relative to the issuer: {cert['pubkey']} -> {full}")
-    if not verify(label, SERVER_ID, cert["start"]):
+    if dot != "." or rest != SERVER_ID or full != f"{label}.{ZONE}":
+        raise SystemExit(f"Key FQDN does not match: {cert['pubkey']} -> {full}")
+    if not verify(label, ZONE, cert["start"]):
         raise SystemExit("key label does not match server id and start")
 
 

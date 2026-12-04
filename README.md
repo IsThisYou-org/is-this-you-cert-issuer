@@ -8,6 +8,8 @@ The public half of the key is published in DNS. Anyone can check the signature. 
 
 When the cert expires, the key is deleted. A signed NXDOMAIN means the cert is expired or pulled.
 
+The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out the bracketed part when `SERVER_ID` is unset. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+
 ## API
 
 `POST /v1/certs`
@@ -65,7 +67,7 @@ HTTP 201. JSON object.
 
 | Field | Meaning |
 | --- | --- |
-| `pubkey` | Key name, relative to `issuer`. The full DNS name is `pubkey` + `.` + `issuer`. |
+| `pubkey` | `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`. |
 | `issuer` | Says who is issuing the cert. Mostly for users, and so sites can decide which issuers' certs they will accept. Maybe a website at that domain, otherwise RDAP for the registrant, or a TXT record at the zone apex. Nothing is mandatory. |
 | `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `api` when you omitted it. |
 | `start` | Unix time, seconds. |
@@ -108,7 +110,7 @@ The issuer curve is P-384. The hash is SHA-384. That is fixed. A phone-held clie
 
 ## DNS record
 
-One TXT record at the full key name, `pubkey` + `.` + `issuer`.
+One TXT record at the Key FQDN.
 
 Two character-strings:
 
@@ -122,7 +124,7 @@ The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not 
 
 The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
 
-TTL is 60 seconds. That is fixed.
+The TXT TTL follows the cert's final lifetime, `expiry` minus `start`. Under 86400 seconds the TTL is 60. At 86400 seconds or more it is 3600. Verifiers still check `expiry` in the cert. The TTL only affects how fast an early delete is seen.
 
 The record is removed at `expiry`.
 
@@ -136,23 +138,27 @@ Four blocks of eight. Hyphens between the blocks. The random part is the whole i
 dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
 ```
 
-`pubkey` is always relative to `issuer`. There is no absolute form, so a key can only live under the issuer's domain. A verifier builds the DNS name by joining them with a dot.
+`pubkey` in the cert is `<4x8>[.SERVER_ID]`. The TXT is at the Key FQDN. There is no absolute form, so a key can only live under the issuer's domain.
 
 ```
 pubkey <4x8>.iss1
 issuer example.com
-full name <4x8>.iss1.example.com
+Key FQDN <4x8>.iss1.example.com
 ```
 
-If `SERVER_ID` is the same as `ISSUER`, `pubkey` is only the 4×8 id. The full name is still `pubkey` + `.` + `issuer`.
+`SERVER_ID` is relative to `ISSUER`. `SERVER_ID=iss1` with `ISSUER=example.com` is the zone `iss1.example.com`. There is no absolute form.
 
-The server id is that full name minus the first label.
+Unset, the zone is `ISSUER` itself, and `pubkey` is only the 4×8 id.
+
+`a.iss1` is still relative. That zone is `a.iss1.example.com`.
+
+The name's server id is the Key FQDN minus the first label.
 
 ```
 <4x8>.iss1.example.com   →   server id iss1.example.com
 ```
 
-Each server owns its own sub-domain, so many servers can sit behind nginx. `SERVER_ID` must be `ISSUER` or a subdomain of it. Anything else fails setup and the container sleeps 1000.
+Each server owns its own sub-domain, so many servers can sit behind nginx.
 
 ## Run
 
@@ -162,7 +168,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
   -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
   -e ISSUER=example.com \
-  -e SERVER_ID=iss1.example.com \
+  -e SERVER_ID=iss1 \
   -e SYSLOG_STDOUT=Y \
   is-this-you-cert-issuer
 ```
@@ -178,7 +184,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 Then:
 
 ```
-dig TXT <pubkey>.<issuer> @127.0.0.1
+dig TXT <Key FQDN> @127.0.0.1
 ```
 
 You should see `"ES384"` and the base64 key.
@@ -187,8 +193,8 @@ You should see `"ES384"` and the base64 key.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ISSUER` | `example.com` | Domain in the cert. `pubkey` is relative to this. When the request omits `api`, the cert `api` is the label `api`. |
-| `SERVER_ID` | same as `ISSUER` | Zone this process owns. Must be `ISSUER` or a subdomain of it. The DNS name is `<4x8>.<SERVER_ID>`. |
+| `ISSUER` | `example.com` | Domain in the cert, and the last part of the Key FQDN. When the request omits `api`, the cert `api` is the label `api`. |
+| `SERVER_ID` | unset | Name under `ISSUER`. `iss1` is the zone `iss1.example.com`. Unset means the issuer zone, and `pubkey` is only the 4×8 id. |
 | `MIN_LIFETIME` | `60` | Shortest `lifetime`, in seconds. Short enough for a login challenge. |
 | `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |
@@ -203,12 +209,12 @@ These are fixed in code:
 * DNS port 53
 * Issuer signature `ES384`, P-384, SHA-384
 * Accepted client `alg` values `ES256` and `ES384`
-* TXT TTL 60 seconds
+* TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 3600. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
 * Body limit 8192 bytes
 
 Set `ISSUER` and `SERVER_ID` before real use. The defaults are only so the container can boot.
 
-Changing `SERVER_ID` after the first start needs an empty data volume. The zone file is kept.
+Changing `SERVER_ID` after the first start needs an empty data volume. The zone file is named from `SERVER_ID` and `ISSUER`, and it is kept.
 
 ## Inside the container
 
@@ -242,6 +248,8 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 `document.rrsets[]` has `name`, `type`, `ttl`, and `wire` (base64 of the rdata).
 
 dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. The de-spooler adds that TXT, then deletes it at `expires_at`.
+
+SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30. An existing zone keeps its old SOA until the data volume is emptied.
 
 ## Image
 

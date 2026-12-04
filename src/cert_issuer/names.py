@@ -8,8 +8,8 @@ bits only pick a lookalike from a fixed pool.
 Bit 0 of character i (leftmost character is i = 0) is bit i of the Unix
 time. Bit 1 is bit i of ``FNV-1a-32(server id) XOR time``.
 
-The server id is the key's full DNS name with the first label removed.
-It is lowercase and has no trailing dot.
+The server id is the Key FQDN with the first label removed.
+It is lowercase.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def generate(server_id: str, unix_time: int) -> str:
     """Build one 4x8 id for ``server_id`` at ``unix_time``."""
 
     if bad_server_id(server_id):
-        raise ValueError("server id must be lowercase and have no trailing dot")
+        raise ValueError("server id must be lowercase and must not end with a dot")
     stamp = unix_time & 0xFFFFFFFF
     mixed = fnv1a32(server_id) ^ stamp
     chars: list[str] = []

@@ -4,6 +4,8 @@ Signs a small JSON cert with a one-time P-384 key.
 
 Publishes the public key as a DNS TXT record. Knot serves the zone unsigned. A DNSSEC proxy in front can sign the answers.
 
+The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out the bracketed part when `SERVER_ID` is unset. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+
 ## Run
 
 ```
@@ -11,7 +13,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
   -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
   -e ISSUER=example.com \
-  -e SERVER_ID=iss1.example.com \
+  -e SERVER_ID=iss1 \
   is-this-you-cert-issuer
 ```
 
@@ -25,7 +27,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 
 ## Record
 
-TXT at `pubkey` + `.` + `issuer`. `pubkey` is relative to `issuer`. If `SERVER_ID` equals `ISSUER`, `pubkey` is only the 4×8 id. Two strings:
+TXT at the Key FQDN. Two strings:
 
 ```
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
@@ -33,12 +35,14 @@ TXT at `pubkey` + `.` + `issuer`. `pubkey` is relative to `issuer`. If `SERVER_I
 
 `sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
 
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
+
 ## Config
 
 | Variable | Default |
 | --- | --- |
 | `ISSUER` | `example.com` |
-| `SERVER_ID` | same as `ISSUER`. Must be `ISSUER` or a subdomain of it. |
+| `SERVER_ID` | unset. Relative to `ISSUER`. `iss1` is the zone `iss1.example.com`. |
 | `MIN_LIFETIME` | `60` |
 | `MAX_LIFETIME` | `7776000` (90 days) |
 | `DEFAULT_LIFETIME` | `7776000` (90 days) |

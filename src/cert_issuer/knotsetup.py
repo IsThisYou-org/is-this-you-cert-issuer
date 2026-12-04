@@ -31,11 +31,11 @@ def write(settings: Settings) -> None:
     _write(settings.tsig_path, f"{TSIG_NAME}\n{TSIG_ALGORITHM}\n{secret}\n", 0o440)
     _write(settings.knot_conf, _config(settings, secret), 0o440)
     if not settings.zone_file.exists():
-        _write(settings.zone_file, zone_file(settings.server_id), 0o644)
+        _write(settings.zone_file, zone_file(settings.zone), 0o644)
 
 
 def _config(settings: Settings, secret: str) -> str:
-    zone = settings.server_id + "."
+    zone = settings.zone + "."
     zone_path = settings.zone_file
     storage = settings.zone_dir
     # Both the address and the key must match. Anything else is refused.

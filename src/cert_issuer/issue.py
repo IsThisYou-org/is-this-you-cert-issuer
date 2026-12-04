@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG, KEY_TTL, public_key_txt
+from cert_issuer.record import ALGORITHMS, ISSUER_ALG, key_ttl, public_key_txt
 from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
@@ -58,9 +58,9 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
 
     private_key = ec.generate_private_key(ISSUER_ALG.curve)
     try:
-        key_label = generate(settings.server_id, start)
-        full_name = f"{key_label}.{settings.server_id}"
-        pubkey = full_name[:-(len(settings.issuer) + 1)]
+        key_label = generate(settings.zone, start)
+        pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
+        full_name = full_key_name(pubkey, settings.issuer)
         signed = {
             "pubkey": pubkey,
             "issuer": settings.issuer,
@@ -82,7 +82,7 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
 
 
 def full_key_name(pubkey: str, issuer: str) -> str:
-    """DNS name of the key. ``pubkey`` is always relative to ``issuer``."""
+    """Return the Key FQDN."""
 
     return f"{pubkey}.{issuer}"
 
@@ -230,14 +230,14 @@ def _sign(private_key, data: bytes) -> str:
 
 def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> bytes:
     wire = base64.b64encode(rdata.to_wire()).decode("ascii")
-    apex = absolute_text(settings.server_id)
+    apex = absolute_text(settings.zone)
     document = {
         "apex":
         apex,
         "rrsets": [{
             "name": absolute_text(pubkey),
             "type": dns.rdatatype.to_text(dns.rdatatype.TXT),
-            "ttl": KEY_TTL,
+            "ttl": key_ttl(expiry - start),
             "wire": [wire],
         }],
     }
@@ -245,8 +245,8 @@ def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> byt
         apex=apex,
         serial=start,
         expires_at=expiry,
-        parent_zone=parent_text(settings.server_id),
-        soa=soa_text(settings.server_id, start),
+        parent_zone=parent_text(settings.zone),
+        soa=soa_text(settings.zone, start),
         soa_ttl=SOA_TTL,
         document=document,
     )

@@ -16,7 +16,7 @@ from cert_issuer.config import ConfigError
 from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, api_url, full_key_name, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
-from cert_issuer.record import ISSUER_ALG, KEY_TTL
+from cert_issuer.record import ISSUER_ALG, key_ttl
 from cert_issuer.spool import decode_job
 from tests.helpers import settings
 
@@ -153,42 +153,60 @@ def test_list_field_list_is_kept(tmp_path):
     assert cert["payload"] == body["payload"]
 
 
+def test_txt_ttl_follows_final_lifetime(tmp_path):
+    wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
+    for lifetime, ttl in ((86399, 60), (86400, 3600)):
+        _cert, job = _issue(tmp_path, {"lifetime": lifetime}, **wide)
+        decoded = decode_job(Path("job"), job)
+        assert decoded.expires_at - _NOW == lifetime
+        assert decoded.document["rrsets"][0]["ttl"] == ttl
+
+
 def test_pubkey_is_relative_to_issuer(tmp_path):
-    cert, job = _issue(tmp_path, {}, server_id="example.com")
+    """Unset SERVER_ID: pubkey is the 4x8 id. DNS uses the Key FQDN."""
+    cert, job = _issue(tmp_path, {}, server_id="")
     assert "." not in cert["pubkey"]
     full = full_key_name(cert["pubkey"], cert["issuer"])
     assert full == cert["pubkey"] + ".example.com"
     assert verify(cert["pubkey"], "example.com", _NOW)
     _public_key_from_job(job, full, cert["expiry"])
 
-    nested, _job = _issue(tmp_path, {}, server_id="a.b.example.com")
-    assert nested["pubkey"].endswith(".a.b")
-    assert full_key_name(nested["pubkey"], "example.com").endswith(".a.b.example.com")
+    nested, _job = _issue(tmp_path, {}, server_id="a.iss1")
+    assert nested["pubkey"].endswith(".a.iss1")
+    assert full_key_name(nested["pubkey"], "example.com") == nested["pubkey"] + ".example.com"
 
 
-def test_server_id_must_sit_under_issuer(tmp_path, monkeypatch):
-    with pytest.raises(ConfigError):
-        settings(tmp_path, server_id="other.example.net")
-    settings(tmp_path, server_id="example.com")
-    settings(tmp_path, server_id="a.b.example.com")
+def test_server_id_is_relative_to_issuer(tmp_path, monkeypatch):
+    from cert_issuer.config import Settings
+
+    plain = settings(tmp_path)
+    assert plain.server_id == "iss1"
+    assert plain.zone == "iss1.example.com"
+    assert settings(tmp_path, server_id="").zone == "example.com"
+    assert settings(tmp_path, server_id="a.iss1").zone == "a.iss1.example.com"
+    assert settings(tmp_path, server_id="keys.example.net").zone == "keys.example.net.example.com"
 
     monkeypatch.setenv("ISSUER", "example.com")
-    monkeypatch.setenv("SERVER_ID", "keys.example.net")
-    with pytest.raises(ConfigError):
-        from cert_issuer.config import Settings
-        Settings.load()
+    monkeypatch.delenv("SERVER_ID", raising=False)
+    assert Settings.load().zone == "example.com"
+
+    monkeypatch.setenv("SERVER_ID", "iss1")
+    loaded = Settings.load()
+    assert loaded.server_id == "iss1"
+    assert loaded.zone == "iss1.example.com"
+
+    monkeypatch.setenv("SERVER_ID", "a.iss1")
+    assert Settings.load().zone == "a.iss1.example.com"
 
     monkeypatch.setenv("ISSUER", "example.com.")
-    monkeypatch.setenv("SERVER_ID", "example.com")
+    monkeypatch.setenv("SERVER_ID", "iss1")
     with pytest.raises(ConfigError) as caught:
-        from cert_issuer.config import Settings
         Settings.load()
     assert "dot" in str(caught.value)
 
     monkeypatch.setenv("ISSUER", "example.com")
-    monkeypatch.setenv("SERVER_ID", "iss1.example.com.")
+    monkeypatch.setenv("SERVER_ID", "iss1.")
     with pytest.raises(ConfigError) as caught:
-        from cert_issuer.config import Settings
         Settings.load()
     assert "dot" in str(caught.value)
 
@@ -368,7 +386,7 @@ def _public_key_from_job(job: bytes, pubkey: str, until: int):
     assert decoded.expires_at == until
     item = decoded.document["rrsets"][0]
     assert item["type"] == "TXT"
-    assert item["ttl"] == KEY_TTL
+    assert item["ttl"] == key_ttl(until - _NOW)
     assert item["name"] == pubkey + "."
     wire = base64.b64decode(item["wire"][0])
     rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
