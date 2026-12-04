@@ -104,6 +104,22 @@ def test_payload_is_copied_unchanged(tmp_path):
     assert "cert:" not in cert
 
 
+def test_list_field_string_is_kept(tmp_path):
+    body = {"payload": {"cert:": "age", "permit:": "*"}}
+    cert, _job = _issue(tmp_path, body)
+    assert cert["payload"]["cert:"] == "age"
+    assert cert["payload"]["permit:"] == "*"
+    assert cert["payload"] == body["payload"]
+
+
+def test_list_field_list_is_kept(tmp_path):
+    body = {"payload": {"cert:": ["age"], "permit:": ["ebay.com", "*"]}}
+    cert, _job = _issue(tmp_path, body)
+    assert cert["payload"]["cert:"] == ["age"]
+    assert cert["payload"]["permit:"] == ["ebay.com", "*"]
+    assert cert["payload"] == body["payload"]
+
+
 def test_pubkey_is_relative_to_issuer(tmp_path):
     cert, job = _issue(tmp_path, {}, server_id="example.com")
     assert "." not in cert["pubkey"]

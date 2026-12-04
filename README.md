@@ -45,6 +45,8 @@ Usual fields inside `payload`:
 | `req:` | Challenge material. |
 | `until` | Contract end, Unix seconds. Plain client data. |
 
+For `cert:` and `permit:`, a string counts as a list of one.
+
 ```json
 {"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}
 ```
