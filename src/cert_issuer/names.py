@@ -1,4 +1,4 @@
-"""4x8 request ids.
+"""4x8 key names.
 
 This is the Python form of IsThisYou-org/is-this-you-reference ``name/``.
 The printed id is 35 characters: four blocks of eight, hyphens between

@@ -12,7 +12,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, issue_cert
+from cert_issuer.config import ConfigError
+from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, api_url, full_key_name, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import ISSUER_ALG, KEY_TTL
@@ -41,15 +42,18 @@ def test_round_trip_and_record(tmp_path):
     assert "alg" not in cert
     assert "lifetime" not in cert
     assert cert["issuer"] == "example.com"
-    assert cert["api"] == "https://api.example.com"
+    assert cert["api"] == "api"
+    assert api_url(cert["api"], cert["issuer"]) == "https://api.example.com"
     assert cert["start"] == _NOW
     assert cert["expiry"] == _NOW + 90
     assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["*"]
     assert cert["payload"]["req:"] == "challenge"
-    assert verify(cert["reqid"], "iss1.example.com", _NOW)
+    assert "reqid" not in cert
     label, _, rest = cert["pubkey"].partition(".")
-    assert rest == "iss1.example.com"
+    assert rest == "iss1"
+    full = full_key_name(cert["pubkey"], cert["issuer"])
+    assert full == f"{label}.iss1.example.com"
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
@@ -57,7 +61,7 @@ def test_round_trip_and_record(tmp_path):
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
+    public_key = _public_key_from_job(job, full, cert["expiry"])
     assert public_key.curve.name == "secp384r1"
     width = ISSUER_ALG.size
     der = encode_dss_signature(
@@ -85,7 +89,7 @@ def test_payload_is_copied_unchanged(tmp_path):
         tmp_path,
         {
             "payload": {
-                "cert:": "age",
+                "cert:": ["age"],
                 "permit:": ["shop.example", "*"],
                 "note": {
                     "n": 1
@@ -93,11 +97,141 @@ def test_payload_is_copied_unchanged(tmp_path):
             },
         },
     )
-    assert cert["payload"]["cert:"] == "age"
+    assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["shop.example", "*"]
     assert cert["payload"]["note"] == {"n": 1}
     assert "until" not in cert["payload"]
     assert "cert:" not in cert
+
+
+def test_list_field_string_is_rejected(tmp_path):
+    for body in (
+        {
+            "payload": {
+                "cert:": "age"
+            }
+        },
+        {
+            "payload": {
+                "permit:": "*"
+            }
+        },
+        {
+            "payload": {
+                "cert:": "age,id"
+            }
+        },
+        {
+            "payload": {
+                "permit:": "ebay.com,shop.example"
+            }
+        },
+        {
+            "payload": {
+                "cert:": ["age", 1]
+            }
+        },
+        {
+            "payload": {
+                "permit:": {
+                    "host": "ebay.com"
+                }
+            }
+        },
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, body)
+        assert caught.value.status == 400
+        assert caught.value.error == "not_a_list"
+
+
+def test_list_field_list_is_kept(tmp_path):
+    body = {"payload": {"cert:": ["age"], "permit:": ["ebay.com", "*"]}}
+    cert, _job = _issue(tmp_path, body)
+    assert cert["payload"]["cert:"] == ["age"]
+    assert cert["payload"]["permit:"] == ["ebay.com", "*"]
+    assert cert["payload"] == body["payload"]
+
+
+def test_pubkey_is_relative_to_issuer(tmp_path):
+    cert, job = _issue(tmp_path, {}, server_id="example.com")
+    assert "." not in cert["pubkey"]
+    full = full_key_name(cert["pubkey"], cert["issuer"])
+    assert full == cert["pubkey"] + ".example.com"
+    assert verify(cert["pubkey"], "example.com", _NOW)
+    _public_key_from_job(job, full, cert["expiry"])
+
+    nested, _job = _issue(tmp_path, {}, server_id="a.b.example.com")
+    assert nested["pubkey"].endswith(".a.b")
+    assert full_key_name(nested["pubkey"], "example.com").endswith(".a.b.example.com")
+
+
+def test_server_id_must_sit_under_issuer(tmp_path, monkeypatch):
+    with pytest.raises(ConfigError):
+        settings(tmp_path, server_id="other.example.net")
+    settings(tmp_path, server_id="example.com")
+    settings(tmp_path, server_id="a.b.example.com")
+
+    monkeypatch.setenv("ISSUER", "example.com")
+    monkeypatch.setenv("SERVER_ID", "keys.example.net")
+    with pytest.raises(ConfigError):
+        from cert_issuer.config import Settings
+        Settings.load()
+
+    monkeypatch.setenv("ISSUER", "example.com.")
+    monkeypatch.setenv("SERVER_ID", "example.com")
+    with pytest.raises(ConfigError) as caught:
+        from cert_issuer.config import Settings
+        Settings.load()
+    assert "dot" in str(caught.value)
+
+    monkeypatch.setenv("ISSUER", "example.com")
+    monkeypatch.setenv("SERVER_ID", "iss1.example.com.")
+    with pytest.raises(ConfigError) as caught:
+        from cert_issuer.config import Settings
+        Settings.load()
+    assert "dot" in str(caught.value)
+
+
+def test_client_api_is_signed_unchanged(tmp_path):
+    bare, _job = _issue(tmp_path, {"api": "api.example.com"})
+    assert bare["api"] == "api.example.com"
+    assert api_url(bare["api"], "example.com") == "https://api.example.com"
+    assert "reqid" not in bare
+
+    label, _job = _issue(tmp_path, {"api": "shop"})
+    assert label["api"] == "shop"
+    assert api_url(label["api"], "example.com") == "https://shop.example.com"
+
+    explicit, _job = _issue(tmp_path, {"api": "https://refresh.example.com"})
+    assert explicit["api"] == "https://refresh.example.com"
+    assert api_url(explicit["api"], "example.com") == "https://refresh.example.com"
+
+    scheme_label, _job = _issue(tmp_path, {"api": "https://api"})
+    assert scheme_label["api"] == "https://api"
+    assert api_url(scheme_label["api"], "example.com") == "https://api.example.com"
+
+    for bad in (
+            "http://api.example.com",
+            "api.example.com/v1",
+            "https://api.example.com/v1",
+            "https://",
+            "",
+            "API.example.com",
+            "https://API.example.com",
+            None,
+            True,
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"api": bad})
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
+
+    for dotted in ("api.", "https://api.example.com.", "example.com."):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"api": dotted})
+        assert caught.value.status == 400
+        assert caught.value.error == "trailing_dot"
 
 
 def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
@@ -216,7 +350,7 @@ def test_tamper_fails(tmp_path):
     signed.pop("sig")
     signed["payload"] = dict(signed["payload"])
     signed["payload"]["cert:"] = ["id"]
-    public_key = _public_key_from_job(job, cert["pubkey"], cert["expiry"])
+    public_key = _public_key_from_job(job, full_key_name(cert["pubkey"], cert["issuer"]), cert["expiry"])
     width = ISSUER_ALG.size
     der = encode_dss_signature(
         int.from_bytes(raw[:width], "big"),

@@ -33,6 +33,9 @@ SOA_TTL = 300
 TSIG_NAME = "ity-update."
 TSIG_ALGORITHM = "hmac-sha256"
 
+# Signed when a request omits api. A label under the issuer domain.
+DEFAULT_API = "api"
+
 DATA_DIR = Path("/opt/data")
 RUN_DIR = Path("/run/knot")
 
@@ -54,11 +57,19 @@ class Settings:
     knot_conf: Path = RUN_DIR / "knot.conf"
     zone_dir: Path = DATA_DIR / "knot"
 
+    def __post_init__(self) -> None:
+        if self.server_id != self.issuer and not self.server_id.endswith("." + self.issuer):
+            raise ConfigError("SERVER_ID must equal ISSUER or be a subdomain of it")
+
     @property
     def api(self) -> str:
-        """Public HTTPS URL. A TLS shedder sits in front of this container."""
+        """Default cert ``api`` when the request omits one.
 
-        return f"https://api.{self.issuer}"
+        The short label ``api``. A client-supplied value is stored as
+        given and is not passed through here.
+        """
+
+        return DEFAULT_API
 
     @property
     def zone_file(self) -> Path:

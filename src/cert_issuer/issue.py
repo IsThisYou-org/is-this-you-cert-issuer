@@ -13,7 +13,7 @@ import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from cert_issuer.config import SOA_TTL, Settings
+from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, KEY_TTL, public_key_txt
@@ -21,7 +21,10 @@ from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
-_TOP_LEVEL = frozenset({"payload", "alg", "lifetime"})
+_TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api"})
+# When present, these payload fields are lists of strings. Not rewritten.
+_LIST_FIELDS = ("cert:", "permit:")
+_HTTPS = "https://"
 # A cert that names a contract end must be asked for at least this long
 # before that end can cap it. Not configurable.
 CONTRACT_MIN_LIFETIME = 7 * 86400
@@ -56,15 +59,14 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     private_key = ec.generate_private_key(ISSUER_ALG.curve)
     try:
         key_label = generate(settings.server_id, start)
-        reqid = generate(settings.server_id, start)
-        pubkey = f"{key_label}.{settings.server_id}"
+        full_name = f"{key_label}.{settings.server_id}"
+        pubkey = full_name[:-(len(settings.issuer) + 1)]
         signed = {
             "pubkey": pubkey,
             "issuer": settings.issuer,
-            "api": settings.api,
+            "api": _cert_api(body, settings),
             "start": start,
             "expiry": expiry,
-            "reqid": reqid,
         }
         if payload is not None:
             signed["payload"] = payload
@@ -75,8 +77,69 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
         del private_key
 
     signed["sig"] = signature
-    job = _job(settings, pubkey, rdata, start, expiry)
+    job = _job(settings, full_name, rdata, start, expiry)
     return signed, job
+
+
+def full_key_name(pubkey: str, issuer: str) -> str:
+    """DNS name of the key. ``pubkey`` is always relative to ``issuer``."""
+
+    return f"{pubkey}.{issuer}"
+
+
+def api_url(api: str, issuer: str) -> str:
+    """URL for a cert ``api``.
+
+    No scheme means ``https://``. A host with no dot is a label under
+    ``issuer``. The signed cert keeps the client's string. Call this
+    only when a URL is needed.
+    """
+
+    host = _api_host(api)
+    if host.endswith("."):
+        raise ValueError("api must not end with a dot")
+    if "." not in host:
+        host = f"{host}.{issuer}"
+    return _HTTPS + host
+
+
+def _cert_api(body: dict, settings: Settings) -> str:
+    """The ``api`` string that is signed.
+
+    A client value is copied unchanged. When the client omits it, the
+    issuer writes the label ``api``.
+    """
+
+    if "api" not in body:
+        return settings.api
+    value = body["api"]
+    if isinstance(value, str) and _api_host(value).endswith("."):
+        raise IssueError(400, "trailing_dot", "api must not end with a dot")
+    if not isinstance(value, str) or not _api_acceptable(value):
+        raise IssueError(400, "bad_request", "api must be a label or a host")
+    return value
+
+
+def _api_host(value: str) -> str:
+    if value.startswith(_HTTPS):
+        return value[len(_HTTPS):]
+    return value
+
+
+def _api_acceptable(value: str) -> bool:
+    if value.startswith(_HTTPS):
+        host = value[len(_HTTPS):]
+    elif "://" in value:
+        return False
+    else:
+        host = value
+    if host == "" or any(mark in host for mark in "/?#"):
+        return False
+    try:
+        _hostname(host, "api")
+    except ConfigError:
+        return False
+    return True
 
 
 def _check_alg(body: dict) -> None:
@@ -135,7 +198,24 @@ def _payload(body: dict) -> dict | None:
     supplied = body["payload"]
     if not isinstance(supplied, dict):
         raise IssueError(400, "bad_request", "payload must be an object")
-    return dict(supplied)
+    copied = dict(supplied)
+    _check_lists(copied)
+    return copied
+
+
+def _check_lists(payload: dict) -> None:
+    """Refuse a ``cert:`` or ``permit:`` that is not a list of strings.
+
+    The value is not rewritten. A string, including one with commas,
+    is not a list.
+    """
+
+    for name in _LIST_FIELDS:
+        if name not in payload:
+            continue
+        value = payload[name]
+        if isinstance(value, str) or not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise IssueError(400, "not_a_list", f"{name} must be a list of strings")
 
 
 def _sign(private_key, data: bytes) -> str:
