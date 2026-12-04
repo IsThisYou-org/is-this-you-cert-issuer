@@ -64,7 +64,7 @@ HTTP 201. JSON object.
 | Field | Meaning |
 | --- | --- |
 | `pubkey` | Key name, relative to `issuer`. The full DNS name is `pubkey` + `.` + `issuer`. |
-| `issuer` | Domain this issuer controls. |
+| `issuer` | Domain this issuer controls. Also how people find out who the issuer is: maybe a website at that domain, otherwise RDAP for the registrant, or a TXT record at the zone apex. Nothing is mandatory. |
 | `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `api` when you omitted it. |
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`. |
