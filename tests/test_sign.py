@@ -89,7 +89,7 @@ def test_payload_is_copied_unchanged(tmp_path):
         tmp_path,
         {
             "payload": {
-                "cert:": "age",
+                "cert:": ["age"],
                 "permit:": ["shop.example", "*"],
                 "note": {
                     "n": 1
@@ -97,19 +97,52 @@ def test_payload_is_copied_unchanged(tmp_path):
             },
         },
     )
-    assert cert["payload"]["cert:"] == "age"
+    assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["shop.example", "*"]
     assert cert["payload"]["note"] == {"n": 1}
     assert "until" not in cert["payload"]
     assert "cert:" not in cert
 
 
-def test_list_field_string_is_kept(tmp_path):
-    body = {"payload": {"cert:": "age", "permit:": "*"}}
-    cert, _job = _issue(tmp_path, body)
-    assert cert["payload"]["cert:"] == "age"
-    assert cert["payload"]["permit:"] == "*"
-    assert cert["payload"] == body["payload"]
+def test_list_field_string_is_rejected(tmp_path):
+    for body in (
+        {
+            "payload": {
+                "cert:": "age"
+            }
+        },
+        {
+            "payload": {
+                "permit:": "*"
+            }
+        },
+        {
+            "payload": {
+                "cert:": "age,id"
+            }
+        },
+        {
+            "payload": {
+                "permit:": "ebay.com,shop.example"
+            }
+        },
+        {
+            "payload": {
+                "cert:": ["age", 1]
+            }
+        },
+        {
+            "payload": {
+                "permit:": {
+                    "host": "ebay.com"
+                }
+            }
+        },
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, body)
+        assert caught.value.status == 400
+        assert caught.value.error == "not_a_list"
 
 
 def test_list_field_list_is_kept(tmp_path):

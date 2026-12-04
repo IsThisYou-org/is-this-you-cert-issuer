@@ -45,7 +45,7 @@ Usual fields inside `payload`:
 | `req:` | Challenge material. |
 | `until` | Contract end, Unix seconds. Plain client data. |
 
-For `cert:` and `permit:`, a string counts as a list of one.
+`cert:` and `permit:` must be a list.
 
 ```json
 {"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}
@@ -86,6 +86,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `lifetime_too_short_for_contract` | `payload.until` is set and `lifetime` is under one week. |
 | 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
 | 400 | `trailing_dot` | `api` ends with a dot. |
+| 400 | `not_a_list` | `cert:` or `permit:` is present and is not a list of strings. |
 | 400 | `bad_request` | Bad JSON, an unknown top-level field, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 

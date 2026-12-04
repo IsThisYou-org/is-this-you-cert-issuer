@@ -226,8 +226,9 @@ components:
       additionalProperties: true
       description: |
         Client data, copied unchanged.
-        `cert:` lists authorised types.
-        `permit:` lists domains it may be submitted to.
+        `cert:` lists authorised types. It must be a list of strings.
+        `permit:` lists domains it may be submitted to. It must be a list of strings.
+        The signed payload keeps the list as sent.
         The `permit:` list controls whether a challenge may name a different API endpoint.
         Absent `permit:` means issuer-only.
         `["*"]` means anywhere, used for age and ID.
@@ -249,6 +250,7 @@ components:
             `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
             `contract_expired` when `payload.until` is not after `start`.
             `trailing_dot` when `api` ends with a dot.
+            `not_a_list` when `cert:` or `permit:` is present and is not a list of strings.
             `bad_request` for other refusals.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["unsupported_alg"]

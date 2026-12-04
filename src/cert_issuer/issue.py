@@ -22,6 +22,8 @@ from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
 _TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api"})
+# When present, these payload fields are lists of strings. Not rewritten.
+_LIST_FIELDS = ("cert:", "permit:")
 _HTTPS = "https://"
 # A cert that names a contract end must be asked for at least this long
 # before that end can cap it. Not configurable.
@@ -196,7 +198,24 @@ def _payload(body: dict) -> dict | None:
     supplied = body["payload"]
     if not isinstance(supplied, dict):
         raise IssueError(400, "bad_request", "payload must be an object")
-    return dict(supplied)
+    copied = dict(supplied)
+    _check_lists(copied)
+    return copied
+
+
+def _check_lists(payload: dict) -> None:
+    """Refuse a ``cert:`` or ``permit:`` that is not a list of strings.
+
+    The value is not rewritten. A string, including one with commas,
+    is not a list.
+    """
+
+    for name in _LIST_FIELDS:
+        if name not in payload:
+            continue
+        value = payload[name]
+        if isinstance(value, str) or not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise IssueError(400, "not_a_list", f"{name} must be a list of strings")
 
 
 def _sign(private_key, data: bytes) -> str:
