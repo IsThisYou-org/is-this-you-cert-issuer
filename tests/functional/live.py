@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Run the container, sign a cert, check the TXT, then watch it expire.
+
+The signature check uses the SPKI from Knot, not a key the issuer kept.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import dns.message
+import dns.name
+import dns.query
+import dns.rcode
+import dns.rdatatype
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from cert_issuer.jcs import canonicalize  # noqa: E402
+from cert_issuer.names import verify  # noqa: E402
+
+IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
+NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
+ISSUER = "example.com"
+SERVER_ID = "iss1.example.com"
+LIFETIME = 25
+
+
+def main() -> None:
+    logs = ""
+    try:
+        _remove()
+        _run()
+        http_port, dns_port = _ports()
+        _wait_health(http_port)
+        certs = []
+        for alg in ("ES384", "ES256"):
+            cert = _post(http_port, alg)
+            _check_cert_shape(cert)
+            strings = _wait_txt(dns_port, cert["pubkey"])
+            _check_dig(dns_port, cert["pubkey"])
+            _verify(cert, strings)
+            certs.append(cert)
+        for cert in certs:
+            _wait_gone(dns_port, cert["pubkey"], cert["expiry"])
+    except Exception:
+        logs = _logs()
+        raise
+    finally:
+        if logs:
+            print(logs, file=sys.stderr)
+        _remove()
+
+
+def _run() -> None:
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            NAME,
+            "--read-only",
+            "--shm-size=64m",
+            "--cap-add",
+            "NET_BIND_SERVICE",
+            "-p",
+            "127.0.0.1::8080",
+            "-p",
+            "127.0.0.1::53/tcp",
+            "-p",
+            "127.0.0.1::53/udp",
+            "-e",
+            f"ISSUER={ISSUER}",
+            "-e",
+            f"SERVER_ID={SERVER_ID}",
+            "-e",
+            "MIN_LIFETIME=1",
+            "-e",
+            "SYSLOG_STDOUT=Y",
+            IMAGE,
+        ],
+        check=True,
+    )
+
+
+def _ports() -> tuple[int, int]:
+    http = _one_port("8080/tcp")
+    dns = _one_port("53/udp")
+    return http, dns
+
+
+def _one_port(which: str) -> int:
+    text = subprocess.check_output(["docker", "port", NAME, which], text=True)
+    return int(text.strip().rsplit(":", 1)[1])
+
+
+def _wait_health(port: int) -> None:
+    deadline = time.time() + 40
+    last = ""
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                if response.status == 200:
+                    return
+                last = str(response.status)
+        except Exception as exc:
+            last = str(exc)
+        time.sleep(1)
+    raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
+
+
+def _post(port: int, alg: str) -> dict:
+    payload = {
+        "alg": alg,
+        "lifetime": LIFETIME,
+        "payload": {
+            "cert:": ["age"],
+            "permit:": ["*"],
+            "req:": "live",
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/certs",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            if response.status != 201:
+                raise SystemExit(f"unexpected status {response.status}: {body}")
+            return body
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"POST failed: {exc.code} {exc.read()!r}\n{_logs()}") from exc
+
+
+def _check_cert_shape(cert: dict) -> None:
+    if "alg" in cert or "lifetime" in cert or "until" in cert:
+        raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
+    if cert.get("issuer") != ISSUER or cert["api"] != f"https://api.{ISSUER}":
+        raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
+    if cert["expiry"] - cert["start"] != LIFETIME:
+        raise SystemExit("lifetime was not applied to expiry")
+    if cert["payload"].get("cert:") != ["age"] or "until" in cert["payload"]:
+        raise SystemExit("payload was not copied")
+    label, dot, rest = cert["pubkey"].partition(".")
+    if dot != "." or rest != SERVER_ID:
+        raise SystemExit(f"pubkey is not under the server id: {cert['pubkey']}")
+    if not verify(label, SERVER_ID, cert["start"]):
+        raise SystemExit("key label does not match server id and start")
+    if not verify(cert["reqid"], SERVER_ID, cert["start"]):
+        raise SystemExit("reqid does not match server id and start")
+
+
+def _wait_txt(port: int, owner: str) -> list[str]:
+    deadline = time.time() + 20
+    last = None
+    while time.time() < deadline:
+        try:
+            strings = _txt(port, owner)
+        except Exception as exc:
+            last = exc
+            time.sleep(0.5)
+            continue
+        if strings is not None:
+            return strings
+        last = "no TXT yet"
+        time.sleep(0.5)
+    raise SystemExit(f"TXT did not appear for {owner}: {last}\n{_logs()}")
+
+
+def _txt(port: int, owner: str) -> list[str] | None:
+    query = dns.message.make_query(owner, dns.rdatatype.TXT)
+    response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2)
+    if response.rcode() == dns.rcode.NXDOMAIN:
+        return None
+    if response.rcode() != dns.rcode.NOERROR:
+        raise RuntimeError(dns.rcode.to_text(response.rcode()))
+    for rrset in response.answer:
+        if rrset.rdtype != dns.rdatatype.TXT:
+            continue
+        for rdata in rrset:
+            return [part.decode("ascii") for part in rdata.strings]
+    return None
+
+
+def _check_dig(port: int, owner: str) -> None:
+    dig = shutil.which("dig")
+    if dig is None:
+        raise SystemExit("dig is not installed")
+    text = subprocess.check_output(
+        [dig, "+time=2", "+tries=1", "@127.0.0.1", "-p",
+         str(port), owner, "TXT"],
+        text=True,
+    )
+    if "ES384" not in text:
+        raise SystemExit(f"dig did not show ES384:\n{text}")
+    print(text)
+
+
+def _verify(cert: dict, strings: list[str]) -> None:
+    if strings[0] != "ES384":
+        raise SystemExit(f"TXT algorithm is {strings[0]!r}")
+    if len(strings) != 2:
+        raise SystemExit(f"TXT should be two strings, got {strings!r}")
+    public_key = load_der_public_key(base64.b64decode(strings[1], validate=True))
+    if public_key.curve.name != "secp384r1":
+        raise SystemExit(f"published key is {public_key.curve.name}")
+    signed = dict(cert)
+    signature = base64.b64decode(signed.pop("sig"), validate=True)
+    if len(signature) != 96:
+        raise SystemExit(f"sig decoded to {len(signature)} bytes, want 96")
+    der = encode_dss_signature(
+        int.from_bytes(signature[:48], "big"),
+        int.from_bytes(signature[48:], "big"),
+    )
+    try:
+        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
+    except InvalidSignature as exc:
+        raise SystemExit("signature did not verify against the TXT key") from exc
+
+
+def _wait_gone(port: int, owner: str, expiry: int) -> None:
+    deadline = max(expiry, int(time.time())) + 15
+    while time.time() < deadline:
+        if time.time() + 0.2 < expiry:
+            time.sleep(0.5)
+            continue
+        try:
+            gone = _nxdomain(port, owner)
+        except Exception:
+            time.sleep(0.5)
+            continue
+        if gone:
+            return
+        time.sleep(0.5)
+    raise SystemExit(f"TXT for {owner} was still present after expiry\n{_logs()}")
+
+
+def _nxdomain(port: int, owner: str) -> bool:
+    query = dns.message.make_query(dns.name.from_text(owner), dns.rdatatype.TXT)
+    response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2)
+    return response.rcode() == dns.rcode.NXDOMAIN
+
+
+def _logs() -> str:
+    try:
+        return subprocess.check_output(["docker", "logs", NAME], text=True, stderr=subprocess.STDOUT)
+    except Exception as exc:
+        return f"(no logs: {exc})"
+
+
+def _remove() -> None:
+    subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+if __name__ == "__main__":
+    main()

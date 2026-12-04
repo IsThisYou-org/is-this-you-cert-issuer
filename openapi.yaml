@@ -1,0 +1,251 @@
+openapi: 3.1.0
+
+info:
+  title: Is this you cert issuer
+  version: "1"
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Signs a small JSON document with a fresh P-256 key and publishes
+    that key in DNS.
+
+    The signature field `sig` is not part of the signed object.
+    The signed bytes are the other fields, canonicalised with JCS
+    (RFC 8785).
+
+    `sig` is standard base64 (RFC 4648 section 4, with `=` padding)
+    of the raw signature `r || s`. Each of `r` and `s` is 48 bytes,
+    big-endian. That is the JWS ES384 signature encoding (RFC 7518).
+    It is not DER. It is not base64url.
+
+    The public key is published as one TXT record with two
+    character-strings. The first is the JOSE name `ES384`. The second
+    is standard base64 of the SubjectPublicKeyInfo DER:
+
+        "ES384" "<base64 SubjectPublicKeyInfo DER>"
+
+    The issuer always signs with ES384. A request `alg` may be
+    `ES384` or `ES256` (phone hardware keys). Both live in the
+    `ALGORITHMS` table in `src/cert_issuer/record.py`.
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Container HTTP port. TLS is ended by a shedder in front.
+
+paths:
+  /v1/certs:
+    post:
+      operationId: issueCert
+      summary: Sign a cert and publish its key
+      description: |
+        The issuer adds `pubkey`, `issuer`, `api`, `start`, `expiry`,
+        and `reqid`, then signs. Client data is only the `payload`
+        object, copied unchanged.         `lifetime` sets `expiry` and is not copied into the cert.
+        If `payload.until` is present, `expiry` is the earlier of
+        `start` plus `lifetime` and that contract end.
+
+        Publication is asynchronous. The response comes back when the
+        spool file is written. The TXT record appears a moment later.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CertRequest"
+            examples:
+              age:
+                summary: Age cert for one hour
+                value:
+                  alg: ES384
+                  lifetime: 3600
+                  payload:
+                    "cert:": ["age"]
+                    "permit:": ["*"]
+                    until: 1790000000
+              challenge:
+                summary: A challenge, default lifetime
+                value:
+                  payload:
+                    "req:": "reply-to-the-site"
+      responses:
+        "201":
+          description: Signed cert. The key is queued for DNS.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cert"
+        "400":
+          description: The request was refused.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                unsupportedAlg:
+                  summary: alg is not ES256 or ES384
+                  value:
+                    error: unsupported_alg
+                    message: alg must be one of ES256, ES384
+                lifetime:
+                  summary: lifetime is outside the configured range
+                  value:
+                    error: lifetime_out_of_range
+                    message: lifetime must be from 1 to 7776000 seconds
+                contract:
+                  summary: contract end is not after start
+                  value:
+                    error: contract_expired
+                    message: payload.until must be after start
+        "413":
+          description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /health:
+    get:
+      operationId: health
+      summary: Process and DNS are up
+      responses:
+        "200":
+          description: Knot answered SOA for this server's zone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: Knot did not answer.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+components:
+  schemas:
+    CertRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        `payload` is copied into the cert unchanged.
+        `payload.until` is a contract end when the client sends one.
+        The issuer does not change that value. It can cap `expiry`.
+      properties:
+        alg:
+          type: string
+          description: |
+            Optional. The client key's algorithm.
+            Absent, `ES384`, or `ES256` is accepted.
+            `ES256` is for a key held in phone hardware.
+            Any other value is rejected with error `unsupported_alg`.
+            Not copied into the cert.
+          examples: ["ES384", "ES256"]
+        lifetime:
+          type: integer
+          minimum: 1
+          description: |
+            Optional lifetime in whole seconds.
+            `expiry` becomes `start` plus this value.
+            If omitted, the default is 7776000 (90 days).
+            Outside the configured minimum and maximum is
+            error `lifetime_out_of_range`.
+            Not copied into the cert.
+            When `payload.until` is set, this value must also be
+            at least 604800 seconds (one week). Shorter is
+            `lifetime_too_short_for_contract`. The contract end
+            may still make the final `expiry` shorter than a week.
+          examples: [3600]
+        payload:
+          $ref: "#/components/schemas/Payload"
+
+    Cert:
+      type: object
+      required: [pubkey, issuer, api, start, expiry, reqid, sig]
+      description: |
+        Every field except `sig` is inside the signed object.
+        Verify by removing `sig`, canonicalising the rest with JCS,
+        and checking `sig` with the key from the TXT record at `pubkey`.
+      properties:
+        pubkey:
+          type: string
+          description: |
+            Full DNS name of the single-use key, with no trailing dot.
+            Shape: `<4x8 id>.<server id>`. Query this name for the TXT.
+          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1.example.com"]
+        issuer:
+          type: string
+          description: Domain the issuer controls.
+          examples: ["example.com"]
+        api:
+          type: string
+          format: uri
+          description: "`https://api.` plus the issuer domain. No path."
+          examples: ["https://api.example.com"]
+        start:
+          type: integer
+          description: Unix time, seconds, when the cert was signed.
+        expiry:
+          type: integer
+          description: |
+            Unix time, seconds, when the DNS key is removed.
+            `start` plus the accepted lifetime, or `payload.until`
+            when that contract end is sooner.
+        payload:
+          $ref: "#/components/schemas/Payload"
+        reqid:
+          type: string
+          description: |
+            A second 4x8 id for this server and this `start` time.
+            The request id. It is not a random extra field with another name.
+          examples: ["aeimquy1-bfjnrvz2-cgkosw37-dhlptx04"]
+        sig:
+          type: string
+          pattern: "^[A-Za-z0-9+/]+=*$"
+          description: |
+            Standard base64 of raw `r || s` (48 bytes + 48 bytes).
+            P-384 with SHA-384. Not DER. Not base64url.
+      additionalProperties: false
+
+    Payload:
+      type: object
+      additionalProperties: true
+      description: |
+        Client data, copied unchanged.
+        `cert:` lists authorised types.
+        `permit:` lists domains it may be submitted to.
+        Absent `permit:` means issuer-only.
+        `["*"]` means anywhere, used for age and ID.
+        `req:` is challenge material.
+        `until` is a contract end, Unix seconds, when the client sends one.
+        The issuer does not change it. If it is not after `start`,
+        the request is rejected with `contract_expired`. If it is
+        sooner than `start` plus `lifetime`, it caps `expiry`.
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: |
+            `unsupported_alg` when `alg` is set and is not `ES256` or `ES384`.
+            `lifetime_out_of_range` when `lifetime` is outside the configured range.
+            `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
+            `contract_expired` when `payload.until` is not after `start`.
+            `bad_request` for other refusals.
+            `payload_too_large` when the body exceeds 8192 bytes.
+          examples: ["unsupported_alg"]
+        message:
+          type: string
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        build:
+          type: string
+          description: Contents of /usr/local/etc/build.txt. Empty when unset.

@@ -1,0 +1,136 @@
+"""Spool files between the API and the de-spooler.
+
+The byte format is the dns-host zone spool, copied from
+IsThisYou-org/is-this-you-dns-host ``src/dns_host/spool.py``:
+
+* magic ``DHZONE1\\n`` (that file, line 15)
+* then one JSON object, ``separators=(",", ":")`` and ``sort_keys=True``
+  (``encode_job``, lines 28-43)
+
+Fields are ``apex``, ``serial``, ``expires_at``, ``parent_zone``, ``soa``,
+``soa_ttl``, and ``document``. ``document`` has ``apex`` and ``rrsets``.
+Each RRset has ``name``, ``type``, ``ttl``, and ``wire`` (base64 of the
+rdata wire). ``submit`` and ``pending`` follow the same file protocol
+(lines 60-107): a reader sees either an empty placeholder or a complete
+file.
+
+dns-host treats one file as a whole zone. This issuer puts only the new
+TXT RRset in ``document``. The de-spooler adds that RRset, then deletes
+it at ``expires_at``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+MAGIC = b"DHZONE1\n"
+
+
+@dataclass
+class SpoolJob:
+    path: Path
+    apex: str
+    serial: int
+    expires_at: int
+    parent_zone: str
+    soa: str
+    soa_ttl: int
+    document: dict
+
+
+def encode_job(
+    *,
+    apex: str,
+    serial: int,
+    expires_at: int,
+    parent_zone: str,
+    soa: str,
+    soa_ttl: int,
+    document: dict,
+) -> bytes:
+    payload = {
+        "apex": apex,
+        "serial": int(serial),
+        "expires_at": int(expires_at),
+        "parent_zone": parent_zone,
+        "soa": soa.replace("\n", " "),
+        "soa_ttl": int(soa_ttl),
+        "document": document,
+    }
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return MAGIC + body.encode("utf-8")
+
+
+def decode_job(path: Path, data: bytes) -> SpoolJob:
+    if not data.startswith(MAGIC):
+        raise ValueError("spool file is not a zone document")
+    try:
+        payload = json.loads(data[len(MAGIC):].decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("spool file is not a zone document") from exc
+    document = payload.get("document")
+    if not isinstance(document, dict) or "rrsets" not in document:
+        raise ValueError("spool file document is incomplete")
+    try:
+        return SpoolJob(
+            path=path,
+            apex=str(payload["apex"]),
+            serial=int(payload["serial"]),
+            expires_at=int(payload["expires_at"]),
+            parent_zone=str(payload["parent_zone"]),
+            soa=str(payload["soa"]),
+            soa_ttl=int(payload["soa_ttl"]),
+            document=document,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("spool file header is incomplete") from exc
+
+
+def submit(spool_dir: Path, payload: bytes) -> Path:
+    """Publish one complete spool file. The final name is the empty placeholder."""
+
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    temporary_dir = spool_dir / "tmp"
+    temporary_dir.mkdir(parents=True, exist_ok=True)
+    placeholder_fd, placeholder_name = tempfile.mkstemp(prefix="job", dir=spool_dir)
+    os.close(placeholder_fd)
+    data_fd, data_name = tempfile.mkstemp(prefix="data", dir=temporary_dir)
+    try:
+        with os.fdopen(data_fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(data_name, placeholder_name)
+    except Exception:
+        if os.path.exists(data_name):
+            os.unlink(data_name)
+        if os.path.exists(placeholder_name):
+            os.unlink(placeholder_name)
+        raise
+    return Path(placeholder_name)
+
+
+def pending(spool_dir: Path) -> list[Path]:
+    """Oldest non-empty regular files. Empty files, directories, and hidden names are ignored."""
+
+    if not spool_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for entry in spool_dir.iterdir():
+        if entry.name.startswith("."):
+            continue
+        if not entry.is_file():
+            continue
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        if size <= 0:
+            continue
+        found.append(entry)
+    found.sort(key=lambda item: (item.stat().st_mtime_ns, item.name))
+    return found
