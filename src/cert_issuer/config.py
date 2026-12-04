@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from cert_issuer.transfer import NotifyTarget, parse_allow_transfer, parse_notify
+
 # Seconds. A requested lifetime must fall inside min..max.
 # 90 days is the span used when the request omits lifetime.
 LIFETIME_FLOOR = 1
@@ -56,6 +58,8 @@ class Settings:
     tsig_path: Path = RUN_DIR / "tsig.key"
     knot_conf: Path = RUN_DIR / "knot.conf"
     zone_dir: Path = DATA_DIR / "knot"
+    notify: tuple[NotifyTarget, ...] = ()
+    allow_transfer: tuple[str, ...] = ()
 
     @property
     def api(self) -> str:
@@ -102,6 +106,8 @@ class Settings:
             min_lifetime=minimum,
             max_lifetime=maximum,
             default_lifetime=default,
+            notify=parse_notify(os.environ.get("NOTIFY", "")),
+            allow_transfer=parse_allow_transfer(os.environ.get("ALLOW_TRANSFER", "")),
         )
 
 

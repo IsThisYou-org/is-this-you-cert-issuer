@@ -40,6 +40,16 @@ def _config(settings: Settings, secret: str) -> str:
     storage = settings.zone_dir
     # Both the address and the key must match. Anything else is refused.
     # difference-no-serial is rejected unless the journal stores the whole zone.
+    # Transfers are a separate ACL, with no TSIG. Updates stay on localhost.
+    remote = _remote_block(settings)
+    transfer = _transfer_acl(settings)
+    acl_names = "localhost_update"
+    notify = ""
+    if transfer:
+        acl_names = "localhost_update, transfer"
+    if settings.notify:
+        names = ", ".join(f"notify{index}" for index in range(len(settings.notify)))
+        notify = f"\n    notify: [ {names} ]"
     return f"""server:
   rundir: "{RUN_DIR}"
   user: ity:ity
@@ -58,25 +68,52 @@ key:
   - id: "{TSIG_NAME}"
     algorithm: {TSIG_ALGORITHM}
     secret: "{secret}"
-
+{remote}
 acl:
   - id: localhost_update
     address: [ "127.0.0.1" ]
     action: update
     key: "{TSIG_NAME}"
     update-type: [ TXT ]
-
+{transfer}
 zone:
   - domain: {zone}
     storage: "{storage}"
     file: "{zone_path}"
-    acl: [ localhost_update ]
+    acl: [ {acl_names} ]{notify}
     dnssec-signing: off
     serial-policy: increment
     journal-content: all
     zonefile-sync: 0
     zonefile-load: difference-no-serial
     journal-max-usage: 16M
+"""
+
+
+def _remote_block(settings: Settings) -> str:
+    if not settings.notify:
+        return ""
+    lines = ["remote:"]
+    for index, target in enumerate(settings.notify):
+        lines.append(f"  - id: notify{index}")
+        lines.append(f'    address: "{target.knot_address()}"')
+    return "\n".join(lines) + "\n"
+
+
+def _transfer_acl(settings: Settings) -> str:
+    addresses: list[str] = []
+    for target in settings.notify:
+        if target.ip not in addresses:
+            addresses.append(target.ip)
+    for item in settings.allow_transfer:
+        if item not in addresses:
+            addresses.append(item)
+    if not addresses:
+        return ""
+    quoted = ", ".join(f'"{item}"' for item in addresses)
+    return f"""  - id: transfer
+    address: [ {quoted} ]
+    action: transfer
 """
 
 

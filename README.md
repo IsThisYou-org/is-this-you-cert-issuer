@@ -200,6 +200,10 @@ You should see `"ES384"` and the base64 key.
 | `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |
 | `SYSLOG_SERVER` | unset | Send logs to this host. |
 | `SYSLOG_STDOUT` | unset | `Y` prints logs on stdout. |
+| `NOTIFY` | unset | Secondaries to notify on each change. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
+| `ALLOW_TRANSFER` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+
+Separate list items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 
 If neither syslog variable is set, logs go to `/opt/data/log/messages`.
 
@@ -249,7 +253,7 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. The de-spooler adds that TXT, then deletes it at `expires_at`.
 
-SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30. An existing zone keeps its old SOA until the data volume is emptied.
+SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30.
 
 ## Image
 
