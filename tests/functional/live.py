@@ -37,6 +37,9 @@ from cert_issuer.names import verify  # noqa: E402
 
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
+NET = "ity-ci-axfr"
+ISSUER_IP = "172.29.40.10"
+NOTIFY_IP = "172.29.40.20"
 ISSUER = "example.com"
 SERVER_ID = "iss1"
 ZONE = f"{SERVER_ID}.{ISSUER}"
@@ -50,6 +53,7 @@ def main() -> None:
         _run()
         http_port, dns_port = _ports()
         _wait_health(http_port)
+        _check_axfr()
         certs = []
         posts = (
             ("ES384", None),
@@ -75,6 +79,8 @@ def main() -> None:
 
 
 def _run() -> None:
+    subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["docker", "network", "create", "--subnet", "172.29.40.0/24", NET], check=True)
     subprocess.run(
         [
             "docker",
@@ -100,10 +106,46 @@ def _run() -> None:
             "MIN_LIFETIME=1",
             "-e",
             "SYSLOG_STDOUT=Y",
+            "-e",
+            f"NOTIFY={NOTIFY_IP}:5353",
+            "-e",
+            f"ALLOW_TRANSFER={ISSUER_IP}",
+            "--network",
+            NET,
+            "--ip",
+            ISSUER_IP,
             IMAGE,
         ],
         check=True,
     )
+
+
+def _check_axfr() -> None:
+    # Query from inside the issuer. 172.29.40.10 is ALLOW_TRANSFER.
+    # 127.0.0.1 is not on either list.
+    allowed = _axfr(ISSUER_IP)
+    if not allowed.startswith("OK"):
+        raise SystemExit(f"AXFR from {ISSUER_IP} failed:\n{allowed}")
+    denied = _axfr("127.0.0.1")
+    if "NOTAUTH" not in denied and "REFUSED" not in denied:
+        raise SystemExit(f"AXFR from 127.0.0.1 was not rejected:\n{denied}")
+
+
+def _axfr(dest: str) -> str:
+    script = ("import dns.query\n"
+              "try:\n"
+              f"    msgs = list(dns.query.xfr({dest!r}, {ZONE!r}, lifetime=5))\n"
+              "except Exception as exc:\n"
+              "    print('ERR', type(exc).__name__, exc)\n"
+              "else:\n"
+              "    print('OK', len(msgs))\n")
+    result = subprocess.run(
+        ["docker", "exec", NAME, "python3", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return result.stdout + result.stderr
 
 
 def _ports() -> tuple[int, int]:
@@ -281,6 +323,7 @@ def _logs() -> str:
 
 def _remove() -> None:
     subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `DEFAULT_LIFETIME` | `7776000` (90 days) |
 | `SYSLOG_STDOUT` | unset. `Y` logs to stdout. |
 | `SYSLOG_SERVER` | unset. Host to send syslog to. |
+| `NOTIFY` | unset. Secondaries to notify. Each may also AXFR/IXFR. |
+| `ALLOW_TRANSFER` | unset. Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+
+If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 
 Data volume: `/opt/data`.
 
