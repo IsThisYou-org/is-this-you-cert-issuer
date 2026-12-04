@@ -249,6 +249,8 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. The de-spooler adds that TXT, then deletes it at `expires_at`.
 
+SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30. An existing zone keeps its old SOA until the data volume is emptied.
+
 ## Image
 
 Local name: `is-this-you-cert-issuer`.

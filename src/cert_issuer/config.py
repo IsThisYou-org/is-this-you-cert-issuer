@@ -24,9 +24,9 @@ MAX_BODY_BYTES = 8192
 
 # SOA timers for the unsigned zone Knot serves. The minimum is the
 # negative-cache TTL once a key name has been removed.
-SOA_REFRESH = 7200
-SOA_RETRY = 1800
-SOA_EXPIRE = 1209600
+SOA_REFRESH = 900
+SOA_RETRY = 300
+SOA_EXPIRE = 259200
 SOA_MINIMUM = 30
 SOA_TTL = 300
 
