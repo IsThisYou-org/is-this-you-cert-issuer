@@ -124,7 +124,7 @@ The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not 
 
 The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
 
-TTL is 60 seconds. That is fixed.
+The TXT TTL follows the cert's final lifetime, `expiry` minus `start`. Under 86400 seconds the TTL is 60. At 86400 seconds or more it is 3600. Verifiers still check `expiry` in the cert. The TTL only affects how fast an early delete is seen.
 
 The record is removed at `expiry`.
 
@@ -209,7 +209,7 @@ These are fixed in code:
 * DNS port 53
 * Issuer signature `ES384`, P-384, SHA-384
 * Accepted client `alg` values `ES256` and `ES384`
-* TXT TTL 60 seconds
+* TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 3600. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
 * Body limit 8192 bytes
 
 Set `ISSUER` and `SERVER_ID` before real use. The defaults are only so the container can boot.

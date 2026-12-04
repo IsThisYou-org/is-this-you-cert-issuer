@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG, KEY_TTL, public_key_txt
+from cert_issuer.record import ALGORITHMS, ISSUER_ALG, key_ttl, public_key_txt
 from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
@@ -237,7 +237,7 @@ def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> byt
         "rrsets": [{
             "name": absolute_text(pubkey),
             "type": dns.rdatatype.to_text(dns.rdatatype.TXT),
-            "ttl": KEY_TTL,
+            "ttl": key_ttl(expiry - start),
             "wire": [wire],
         }],
     }

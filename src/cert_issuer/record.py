@@ -52,8 +52,19 @@ ALGORITHMS = {
 # The cert signature and the published key. Not a request option.
 ISSUER_ALG = ALGORITHMS["ES384"]
 
-# Short, so a removed key stops being cached quickly. Not configurable.
-KEY_TTL = 60
+# TXT TTL from the cert's final lifetime (expiry minus start). Not configurable.
+# A verifier still checks expiry. The TTL only affects how fast an early delete is seen.
+KEY_TTL_SHORT = 60
+KEY_TTL_LONG = 3600
+KEY_TTL_LONG_LIFETIME = 86400
+
+
+def key_ttl(lifetime: int) -> int:
+    """TXT TTL for a cert that lives ``lifetime`` seconds."""
+
+    if lifetime >= KEY_TTL_LONG_LIFETIME:
+        return KEY_TTL_LONG
+    return KEY_TTL_SHORT
 
 
 def public_key_txt(public_key):

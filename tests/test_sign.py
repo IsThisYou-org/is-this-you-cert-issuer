@@ -16,7 +16,7 @@ from cert_issuer.config import ConfigError
 from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, api_url, full_key_name, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
-from cert_issuer.record import ISSUER_ALG, KEY_TTL
+from cert_issuer.record import ISSUER_ALG, key_ttl
 from cert_issuer.spool import decode_job
 from tests.helpers import settings
 
@@ -151,6 +151,15 @@ def test_list_field_list_is_kept(tmp_path):
     assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["ebay.com", "*"]
     assert cert["payload"] == body["payload"]
+
+
+def test_txt_ttl_follows_final_lifetime(tmp_path):
+    wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
+    for lifetime, ttl in ((86399, 60), (86400, 3600)):
+        _cert, job = _issue(tmp_path, {"lifetime": lifetime}, **wide)
+        decoded = decode_job(Path("job"), job)
+        assert decoded.expires_at - _NOW == lifetime
+        assert decoded.document["rrsets"][0]["ttl"] == ttl
 
 
 def test_pubkey_is_relative_to_issuer(tmp_path):
@@ -377,7 +386,7 @@ def _public_key_from_job(job: bytes, pubkey: str, until: int):
     assert decoded.expires_at == until
     item = decoded.document["rrsets"][0]
     assert item["type"] == "TXT"
-    assert item["ttl"] == KEY_TTL
+    assert item["ttl"] == key_ttl(until - _NOW)
     assert item["name"] == pubkey + "."
     wire = base64.b64decode(item["wire"][0])
     rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))

@@ -35,6 +35,8 @@ TXT at the Key FQDN. Two strings:
 
 `sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
 
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
+
 ## Config
 
 | Variable | Default |
