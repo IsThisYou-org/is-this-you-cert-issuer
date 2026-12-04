@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, issue_cert
+from cert_issuer.issue import CONTRACT_MIN_LIFETIME, IssueError, api_url, issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import ISSUER_ALG, KEY_TTL
@@ -47,7 +47,7 @@ def test_round_trip_and_record(tmp_path):
     assert cert["payload"]["cert:"] == ["age"]
     assert cert["payload"]["permit:"] == ["*"]
     assert cert["payload"]["req:"] == "challenge"
-    assert verify(cert["reqid"], "iss1.example.com", _NOW)
+    assert "reqid" not in cert
     label, _, rest = cert["pubkey"].partition(".")
     assert rest == "iss1.example.com"
     assert verify(label, "iss1.example.com", _NOW)
@@ -98,6 +98,33 @@ def test_payload_is_copied_unchanged(tmp_path):
     assert cert["payload"]["note"] == {"n": 1}
     assert "until" not in cert["payload"]
     assert "cert:" not in cert
+
+
+def test_client_api_is_signed_unchanged(tmp_path):
+    bare, _job = _issue(tmp_path, {"api": "api.example.com"})
+    assert bare["api"] == "api.example.com"
+    assert api_url(bare["api"]) == "https://api.example.com"
+    assert "reqid" not in bare
+
+    explicit, _job = _issue(tmp_path, {"api": "https://refresh.example.com"})
+    assert explicit["api"] == "https://refresh.example.com"
+    assert api_url(explicit["api"]) == "https://refresh.example.com"
+
+    for bad in (
+            "http://api.example.com",
+            "api.example.com/v1",
+            "https://api.example.com/v1",
+            "https://",
+            "",
+            "API.example.com",
+            "https://API.example.com",
+            None,
+            True,
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"api": bad})
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
 
 
 def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):

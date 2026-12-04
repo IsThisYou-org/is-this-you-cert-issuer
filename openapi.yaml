@@ -7,7 +7,7 @@ info:
     name: MIT
     identifier: MIT
   description: |
-    Signs a small JSON document with a fresh P-256 key and publishes
+    Signs a small JSON document with a fresh P-384 key and publishes
     that key in DNS.
 
     The signature field `sig` is not part of the signed object.
@@ -39,9 +39,11 @@ paths:
       operationId: issueCert
       summary: Sign a cert and publish its key
       description: |
-        The issuer adds `pubkey`, `issuer`, `api`, `start`, `expiry`,
-        and `reqid`, then signs. Client data is only the `payload`
-        object, copied unchanged.         `lifetime` sets `expiry` and is not copied into the cert.
+        The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
+        signs. `api` is the refresh endpoint: the client's string when
+        they sent one, otherwise `https://api.` plus the issuer domain.
+        Client data is only the `payload` object, copied unchanged.
+        `lifetime` sets `expiry` and is not copied into the cert.
         If `payload.until` is present, `expiry` is the earlier of
         `start` plus `lifetime` and that contract end.
 
@@ -156,12 +158,20 @@ components:
             `lifetime_too_short_for_contract`. The contract end
             may still make the final `expiry` shorter than a week.
           examples: [3600]
+        api:
+          type: string
+          description: |
+            Optional refresh endpoint. A host, or `https://` plus that host.
+            No path. Copied into the cert unchanged.
+            If omitted, the cert `api` is `https://api.` plus the issuer domain.
+            A missing scheme means `https://` when a URL is built from the value.
+          examples: ["api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
 
     Cert:
       type: object
-      required: [pubkey, issuer, api, start, expiry, reqid, sig]
+      required: [pubkey, issuer, api, start, expiry, sig]
       description: |
         Every field except `sig` is inside the signed object.
         Verify by removing `sig`, canonicalising the rest with JCS,
@@ -179,9 +189,13 @@ components:
           examples: ["example.com"]
         api:
           type: string
-          format: uri
-          description: "`https://api.` plus the issuer domain. No path."
-          examples: ["https://api.example.com"]
+          description: |
+            Endpoint the app goes to when it needs the cert refreshed.
+            A host, or `https://` plus that host. No path.
+            If the scheme is missing, `https://` is implied when a URL is built.
+            The signed value is the client's string, or `https://api.` plus
+            the issuer domain when the client omitted `api`.
+          examples: ["https://api.example.com", "api.example.com"]
         start:
           type: integer
           description: Unix time, seconds, when the cert was signed.
@@ -193,12 +207,6 @@ components:
             when that contract end is sooner.
         payload:
           $ref: "#/components/schemas/Payload"
-        reqid:
-          type: string
-          description: |
-            A second 4x8 id for this server and this `start` time.
-            The request id. It is not a random extra field with another name.
-          examples: ["aeimquy1-bfjnrvz2-cgkosw37-dhlptx04"]
         sig:
           type: string
           pattern: "^[A-Za-z0-9+/]+=*$"
@@ -214,6 +222,7 @@ components:
         Client data, copied unchanged.
         `cert:` lists authorised types.
         `permit:` lists domains it may be submitted to.
+        The `permit:` list controls whether a challenge may name a different API endpoint.
         Absent `permit:` means issuer-only.
         `["*"]` means anywhere, used for age and ID.
         `req:` is challenge material.

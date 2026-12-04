@@ -56,7 +56,11 @@ class Settings:
 
     @property
     def api(self) -> str:
-        """Public HTTPS URL. A TLS shedder sits in front of this container."""
+        """Default cert ``api`` when the request omits one.
+
+        Always a full ``https://`` URL. A client-supplied ``api`` is
+        stored as given and is not passed through here.
+        """
 
         return f"https://api.{self.issuer}"
 

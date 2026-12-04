@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+from cert_issuer.issue import api_url  # noqa: E402
 from cert_issuer.jcs import canonicalize  # noqa: E402
 from cert_issuer.names import verify  # noqa: E402
 
@@ -49,9 +50,13 @@ def main() -> None:
         http_port, dns_port = _ports()
         _wait_health(http_port)
         certs = []
-        for alg in ("ES384", "ES256"):
-            cert = _post(http_port, alg)
-            _check_cert_shape(cert)
+        posts = (
+            ("ES384", None),
+            ("ES256", "api.example.com"),
+        )
+        for alg, api in posts:
+            cert = _post(http_port, alg, api)
+            _check_cert_shape(cert, api)
             strings = _wait_txt(dns_port, cert["pubkey"])
             _check_dig(dns_port, cert["pubkey"])
             _verify(cert, strings)
@@ -125,7 +130,7 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
-def _post(port: int, alg: str) -> dict:
+def _post(port: int, alg: str, api: str | None) -> dict:
     payload = {
         "alg": alg,
         "lifetime": LIFETIME,
@@ -135,6 +140,8 @@ def _post(port: int, alg: str) -> dict:
             "req:": "live",
         },
     }
+    if api is not None:
+        payload["api"] = api
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/certs",
@@ -152,11 +159,14 @@ def _post(port: int, alg: str) -> dict:
         raise SystemExit(f"POST failed: {exc.code} {exc.read()!r}\n{_logs()}") from exc
 
 
-def _check_cert_shape(cert: dict) -> None:
-    if "alg" in cert or "lifetime" in cert or "until" in cert:
+def _check_cert_shape(cert: dict, api: str | None) -> None:
+    if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert:
         raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
-    if cert.get("issuer") != ISSUER or cert["api"] != f"https://api.{ISSUER}":
+    expected = f"https://api.{ISSUER}" if api is None else api
+    if cert.get("issuer") != ISSUER or cert["api"] != expected:
         raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
+    if api_url(cert["api"]) != f"https://api.{ISSUER}":
+        raise SystemExit(f"api URL was not https: {api_url(cert['api'])}")
     if cert["expiry"] - cert["start"] != LIFETIME:
         raise SystemExit("lifetime was not applied to expiry")
     if cert["payload"].get("cert:") != ["age"] or "until" in cert["payload"]:
@@ -166,8 +176,6 @@ def _check_cert_shape(cert: dict) -> None:
         raise SystemExit(f"pubkey is not under the server id: {cert['pubkey']}")
     if not verify(label, SERVER_ID, cert["start"]):
         raise SystemExit("key label does not match server id and start")
-    if not verify(cert["reqid"], SERVER_ID, cert["start"]):
-        raise SystemExit("reqid does not match server id and start")
 
 
 def _wait_txt(port: int, owner: str) -> list[str]:

@@ -13,7 +13,7 @@ import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from cert_issuer.config import SOA_TTL, Settings
+from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, KEY_TTL, public_key_txt
@@ -21,7 +21,8 @@ from cert_issuer.spool import encode_job
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
-_TOP_LEVEL = frozenset({"payload", "alg", "lifetime"})
+_TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api"})
+_HTTPS = "https://"
 # A cert that names a contract end must be asked for at least this long
 # before that end can cap it. Not configurable.
 CONTRACT_MIN_LIFETIME = 7 * 86400
@@ -56,15 +57,13 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     private_key = ec.generate_private_key(ISSUER_ALG.curve)
     try:
         key_label = generate(settings.server_id, start)
-        reqid = generate(settings.server_id, start)
         pubkey = f"{key_label}.{settings.server_id}"
         signed = {
             "pubkey": pubkey,
             "issuer": settings.issuer,
-            "api": settings.api,
+            "api": _cert_api(body, settings),
             "start": start,
             "expiry": expiry,
-            "reqid": reqid,
         }
         if payload is not None:
             signed["payload"] = payload
@@ -77,6 +76,49 @@ def issue_cert(body: object, settings: Settings, now: int | None = None) -> tupl
     signed["sig"] = signature
     job = _job(settings, pubkey, rdata, start, expiry)
     return signed, job
+
+
+def api_url(api: str) -> str:
+    """URL for a cert ``api``. A missing scheme means ``https://``.
+
+    The signed cert keeps the client's string. Call this only when a
+    URL is needed.
+    """
+
+    if "://" in api:
+        return api
+    return _HTTPS + api
+
+
+def _cert_api(body: dict, settings: Settings) -> str:
+    """The ``api`` string that is signed.
+
+    A client value is copied unchanged. When the client omits it, the
+    issuer writes ``https://api.`` plus its own domain.
+    """
+
+    if "api" not in body:
+        return settings.api
+    value = body["api"]
+    if not isinstance(value, str) or not _api_acceptable(value):
+        raise IssueError(400, "bad_request", "api must be a host or an https URL")
+    return value
+
+
+def _api_acceptable(value: str) -> bool:
+    if value.startswith(_HTTPS):
+        host = value[len(_HTTPS):]
+    elif "://" in value:
+        return False
+    else:
+        host = value
+    if host == "" or any(mark in host for mark in "/?#"):
+        return False
+    try:
+        _hostname(host, "api")
+    except ConfigError:
+        return False
+    return True
 
 
 def _check_alg(body: dict) -> None:

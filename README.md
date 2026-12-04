@@ -25,6 +25,7 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | `payload` | no | The client's data. Copied into the cert unchanged. |
 | `alg` | no | The client key's algorithm. Absent, `ES384`, or `ES256` is accepted. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
 | `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
+| `api` | no | Endpoint the app uses to refresh the cert. A host, or `https://` plus that host. Copied into the cert unchanged. If omitted, the issuer writes `https://api.` plus `issuer`. |
 
 `payload.until` is the contract end, if the client sends one. The issuer does not change that value.
 
@@ -40,13 +41,21 @@ Usual fields inside `payload`:
 | Field | What it means |
 | --- | --- |
 | `cert:` | Types the cert authorises. Example: `["age"]`. |
-| `permit:` | Domains the cert may be sent to. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
+| `permit:` | Domains the cert may be sent to. The `permit:` list controls whether a challenge may name a different API endpoint. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
 | `req:` | Challenge material. |
 | `until` | Contract end, Unix seconds. Plain client data. |
 
 ```json
 {"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}
 ```
+
+In this age example, `permit: ["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
+
+The cert's own `api` is always allowed. `permit:` only adds extra endpoints.
+
+An issuer at `ebay-keys.com` with `permit: ["ebay.com"]` lets attestations go to `ebay.com`.
+
+`permit:` entries match the endpoint's host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
 
 ### Response
 
@@ -56,10 +65,9 @@ HTTP 201. JSON object.
 | --- | --- |
 | `pubkey` | Full DNS name of this cert's key. No trailing dot. |
 | `issuer` | Domain this issuer controls. |
-| `api` | `https://api.` plus `issuer`. No path. |
+| `api` | Endpoint the app goes to when it needs the cert refreshed. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `https://api.` plus `issuer` when you omitted it. |
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`. |
-| `reqid` | 4×8 request id for this server and this `start`. |
 | `payload` | Your payload, unchanged. Omitted when you did not send one. |
 | `sig` | The signature. See below. |
 
@@ -116,7 +124,7 @@ The record is removed at `expiry`.
 
 ## Names
 
-Key names and `reqid` use the 4×8 form from [is-this-you-reference](https://github.com/IsThisYou-org/is-this-you-reference) `name/`.
+Key names use the 4×8 form from [is-this-you-reference](https://github.com/IsThisYou-org/is-this-you-reference) `name/`.
 
 Four blocks of eight. Hyphens between the blocks. The random part is the whole id.
 
@@ -167,7 +175,7 @@ You should see `"ES384"` and the base64 key.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ISSUER` | `example.com` | Domain in the cert. `api` is `https://api.` plus this. |
+| `ISSUER` | `example.com` | Domain in the cert. When the request omits `api`, the cert `api` is `https://api.` plus this. |
 | `SERVER_ID` | same as `ISSUER` | Zone this process owns. Keys are `<4x8>.<SERVER_ID>`. |
 | `MIN_LIFETIME` | `60` | Shortest `lifetime`, in seconds. Short enough for a login challenge. |
 | `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |

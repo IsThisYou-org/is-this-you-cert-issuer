@@ -1,6 +1,6 @@
 # is-this-you-cert-issuer
 
-Signs a small JSON cert with a one-time P-256 key.
+Signs a small JSON cert with a one-time P-384 key.
 
 Publishes the public key as a DNS TXT record. Knot serves the zone unsigned. A DNSSEC proxy in front can sign the answers.
 
