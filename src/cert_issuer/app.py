@@ -81,7 +81,7 @@ def _build() -> str:
 
 def _soa_ok(settings: Settings) -> bool:
     try:
-        query = dns.message.make_query(settings.server_id, dns.rdatatype.SOA)
+        query = dns.message.make_query(settings.zone, dns.rdatatype.SOA)
         response = dns.query.udp(query, "127.0.0.1", port=DNS_PORT, timeout=0.5)
     except Exception:
         return False

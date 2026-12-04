@@ -57,10 +57,6 @@ class Settings:
     knot_conf: Path = RUN_DIR / "knot.conf"
     zone_dir: Path = DATA_DIR / "knot"
 
-    def __post_init__(self) -> None:
-        if self.server_id != self.issuer and not self.server_id.endswith("." + self.issuer):
-            raise ConfigError("SERVER_ID must equal ISSUER or be a subdomain of it")
-
     @property
     def api(self) -> str:
         """Default cert ``api`` when the request omits one.
@@ -72,14 +68,25 @@ class Settings:
         return DEFAULT_API
 
     @property
+    def zone(self) -> str:
+        """Zone apex. ``server_id`` is relative to ``issuer``.
+
+        Empty ``server_id`` means the issuer zone itself.
+        """
+
+        if self.server_id == "":
+            return self.issuer
+        return f"{self.server_id}.{self.issuer}"
+
+    @property
     def zone_file(self) -> Path:
-        return self.zone_dir / f"{self.server_id}.zone"
+        return self.zone_dir / f"{self.zone}.zone"
 
     @classmethod
     def load(cls) -> Settings:
         issuer = _hostname(_optional("ISSUER", "example.com"), "ISSUER")
         server_raw = os.environ.get("SERVER_ID", "").strip()
-        server_id = issuer if server_raw == "" else _hostname(server_raw, "SERVER_ID")
+        server_id = "" if server_raw == "" else _hostname(server_raw, "SERVER_ID")
         minimum = _seconds("MIN_LIFETIME", DEFAULT_MIN_LIFETIME)
         maximum = _seconds("MAX_LIFETIME", DEFAULT_MAX_LIFETIME)
         default = _seconds("DEFAULT_LIFETIME", DEFAULT_LIFETIME)
@@ -113,7 +120,7 @@ def _seconds(name: str, default: int) -> int:
 
 
 def _hostname(value: str, what: str) -> str:
-    """Lowercase DNS name, no trailing dot. Rejects anything else."""
+    """Lowercase DNS name. A name that ends with a dot is rejected."""
 
     if value != value.lower():
         raise ConfigError(f"{what} must be lowercase")

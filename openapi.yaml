@@ -42,8 +42,7 @@ paths:
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
-        `pubkey` is relative to `issuer`. The DNS name is those two
-        fields joined with a dot.
+        The TXT record is at the Key FQDN.
         Client data is only the `payload` object, copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         If `payload.until` is present, `expiry` is the earlier of
@@ -179,16 +178,13 @@ components:
       description: |
         Every field except `sig` is inside the signed object.
         Verify by removing `sig`, canonicalising the rest with JCS,
-        and checking `sig` with the key from the TXT record at
-        `pubkey` + `.` + `issuer`.
+        and checking `sig` with the key from the TXT record at the Key FQDN.
       properties:
         pubkey:
           type: string
           description: |
-            Key name, relative to `issuer`.
-            Shape: `<4x8 id>.<server label>`, or only the `<4x8 id>` when
-            the server zone is the issuer domain.
-            The DNS name to query is `pubkey` + `.` + `issuer`.
+            `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+            Query the Key FQDN.
           examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1"]
         issuer:
           type: string
