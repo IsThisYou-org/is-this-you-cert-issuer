@@ -621,6 +621,9 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
     _check_lists(copied)
     _check_color(copied)
     cert = _is_cert(copied)
+    if "permit" in copied and not cert:
+        raise IssueError(400, "permit_without_certs",
+                         "payload.permit is only allowed when payload.cert lists something")
     if cert and "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
     if "domain" in copied:

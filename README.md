@@ -47,7 +47,7 @@ Fields inside `payload`:
 | `domain` | when `cert` is a non-empty list | Domain the cert is issued to. ASCII punycode. See above. Optional when `cert` is absent or empty. When it is present it is checked the same way. |
 | `until` | when `cert` is a non-empty list | Contract end, Unix seconds. Must be after `start`. Optional when `cert` is absent or empty. |
 | `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
-| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
+| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Only on a request whose `cert` list is non-empty. Otherwise HTTP 400 `permit_without_certs`. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
 | `color` | no | Display only. When present it must be `#RRGGBB`. Anything else is HTTP 400. The value is copied unchanged. |
 | `label` | no | Display only. Copied unchanged. |
 
@@ -96,6 +96,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
 | 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
+| 400 | `permit_without_certs` | `permit` is present and `cert` is absent or empty. |
 | 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
 | 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
 | 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under the Signed Object's `issuer`. |

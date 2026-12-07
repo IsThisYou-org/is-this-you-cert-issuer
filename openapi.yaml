@@ -668,8 +668,10 @@ components:
         `until` is optional and an omitted `lifetime` is one hour.
         An age cert uses `age_<min>-<max>` or `age_<min>+`,
         for example `age_18-20` or `age_21+`.
-        `permit` lists domains it may be submitted to. It must be a list
-        of strings when present. The signed payload keeps the list as sent.
+        `permit` lists domains it may be submitted to. It is only allowed
+        when `cert` is a non-empty list. Otherwise the error is
+        `permit_without_certs`. It must be a list of strings when present.
+        The signed payload keeps the list as sent.
         Absent `permit` means issuer-only.
         `["*"]` means anywhere, used for age and ID.
         Entries match the endpoint host exactly.
@@ -706,7 +708,8 @@ components:
           items:
             type: string
           description: |
-            Domains the cert may be submitted to. Absent means issuer-only.
+            Domains the cert may be submitted to. Only when `cert` is a non-empty list.
+            Absent means issuer-only.
             `*` means any host. Exact host match.
           examples: [["*"], ["ebay.com"]]
         color:
@@ -799,6 +802,7 @@ components:
             `contract_expired` when `payload.until` is not after `start`, including a refresh after `until`.
             `trailing_dot` when `api` ends with a dot.
             `not_a_list` when `cert` or `permit` is present and is not a list of strings.
+            `permit_without_certs` when `permit` is present and `cert` is absent or empty.
             `not_our_cert` when a refresh cert was not signed by this server.
             `cert_key_invalid` when the cert's published key did not validate.
             `user_key_not_signed` when the user key has no secure TXT under `issuer`.

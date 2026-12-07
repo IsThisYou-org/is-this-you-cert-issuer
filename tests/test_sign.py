@@ -134,6 +134,24 @@ def test_color_must_be_web_hex(tmp_path):
         assert "#RRGGBB" in str(caught.value)
 
 
+def test_permit_requires_a_cert_list(tmp_path):
+    accepted, _job = _issue(tmp_path, {"payload": claim(now=_NOW, permit=["ebay.com", "*"])})
+    assert accepted["payload"]["permit"] == ["ebay.com", "*"]
+    assert accepted["payload"]["cert"] == ["age_18-20"]
+
+    for payload in (
+            claim(now=_NOW, cert=[]),
+        {
+            key: value
+            for key, value in claim(now=_NOW).items() if key != "cert"
+        },
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": payload})
+        assert caught.value.status == 400
+        assert caught.value.error == "permit_without_certs"
+
+
 def test_list_field_string_is_rejected(tmp_path):
     for supplied in (
         {
@@ -284,16 +302,24 @@ def test_omitted_lifetime_follows_the_payload(tmp_path):
 
     bare = claim(now=_NOW)
     del bare["cert"]
+    del bare["permit"]
     del bare["until"]
     short, _job = _issue(tmp_path, {"payload": bare}, **wide)
     assert "until" not in short["payload"]
     assert short["expiry"] == _NOW + 3600
 
-    capped, _job = _issue(tmp_path, {"payload": claim(now=_NOW, cert=[], until=_NOW + 100)}, **wide)
+    empty_permit = claim(now=_NOW, cert=[], until=_NOW + 100)
+    del empty_permit["permit"]
+    capped, _job = _issue(tmp_path, {"payload": empty_permit}, **wide)
     assert capped["expiry"] == _NOW + 100
 
     with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"payload": claim(now=_NOW, cert=[], until=_NOW)}, **wide)
+        _issue(tmp_path, {
+            "payload": {
+                key: value
+                for key, value in claim(now=_NOW, cert=[], until=_NOW).items() if key != "permit"
+            }
+        }, **wide)
     assert caught.value.error == "contract_expired"
 
 
@@ -329,6 +355,7 @@ def test_refresh_lifetime_follows_the_original_payload(tmp_path):
 
     bare = claim(now=_NOW)
     del bare["cert"]
+    del bare["permit"]
     other, other_job = _issue(tmp_path, {"lifetime": 40, "payload": bare}, **wide)
     other_key = _public_key(other_job, full_key_name(other["pubkey"], other["issuer"]))
 
@@ -513,11 +540,14 @@ def test_contract_end_caps_expiry(tmp_path):
 
     supplied = claim(now=_NOW)
     del supplied["cert"]
+    del supplied["permit"]
     plain, _job = _issue(tmp_path, {"payload": supplied})
     assert "cert" not in plain["payload"]
     assert plain["expiry"] == _NOW + 60
 
-    empty, _job = _issue(tmp_path, _body(payload=claim(now=_NOW, cert=[])))
+    empty_list = claim(now=_NOW, cert=[])
+    del empty_list["permit"]
+    empty, _job = _issue(tmp_path, _body(payload=empty_list))
     assert empty["payload"]["cert"] == []
     assert empty["expiry"] == _NOW + 60
 
