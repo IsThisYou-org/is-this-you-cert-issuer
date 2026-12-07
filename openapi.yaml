@@ -25,9 +25,8 @@ info:
 
         "ES384" "<base64 SubjectPublicKeyInfo DER>"
 
-    The issuer always signs with ES384. A request `alg` may be
-    `ES384` or `ES256` (phone hardware keys). Both live in the
-    `ALGORITHMS` table in `src/cert_issuer/record.py`.
+    Every signature is ES384 (P-384, SHA-384, algorithm 14). That is
+    the only row in the `ALGORITHMS` table in `src/cert_issuer/record.py`.
 
     Verifiers MUST check `expiry` and MUST NOT treat a published key
     as proof the cert is still valid. At `expiry` one DNS update deletes
@@ -62,7 +61,8 @@ paths:
         whichever name is published immediately. Verifiers MUST check
         `expiry`. A published key is not proof the cert is still valid.
 
-        `payload.domain` must be ASCII punycode. It is decoded with
+        `payload.domain` is required when `payload.cert` is a non-empty
+        list, and optional otherwise. When it is present it must be ASCII punycode. It is decoded with
         IDNA2008 and, if that rejects the name, with the builtin IDNA
         codec, which accepts emoji labels. The decoded name is encoded
         back the same way and must match the submitted name, ignoring
@@ -88,7 +88,7 @@ paths:
               age:
                 summary: Age cert for one hour
                 value:
-                  alg: ES384
+                  key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
                   lifetime: 3600
                   payload:
                     domain: shop.example
@@ -113,18 +113,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
               examples:
-                unsupportedAlg:
-                  summary: alg is not ES256 or ES384
-                  value:
-                    error: unsupported_alg
-                    message: alg must be one of ES256, ES384
                 lifetime:
                   summary: lifetime is outside the configured range
                   value:
                     error: lifetime_out_of_range
                     message: lifetime must be from min_lifetime to max_lifetime seconds
                 missingDomain:
-                  summary: payload.domain is absent
+                  summary: a cert list was sent without payload.domain
                   value:
                     error: missing_domain
                     message: payload.domain is required
@@ -185,11 +180,11 @@ paths:
         operation never responds with a redirect.
 
         The body carries the old signed cert and a signature from one
-        of the user's single-use keys published under `payload.domain`.
+        of the user's single-use keys published under the Signed Object's `issuer`.
         The issuer keeps no cert store. It checks that the old cert is
         one it signed and that the key's TXT still validates under the
         DNSSEC walk, that the request signature validates under
-        `payload.domain`, and, when `payload.until` is set, that now is before it.
+        `issuer`, and, when `payload.until` is set, that now is before it.
 
         Before `expiry` the issuer reads the key at the cert's name.
         At and after `expiry` it reads `exp-` plus that first label,
@@ -225,19 +220,25 @@ paths:
               refresh:
                 summary: Refresh with a user single-use key
                 value:
-                  cert:
-                    pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
-                    issuer: example.com
-                    api: api
-                    start: 1700000000
-                    expiry: 1700086400
-                    payload:
-                      domain: shop.example
-                      until: 1893456000
-                      cert: ["age_18-20"]
-                      permit: ["*"]
-                    sig: AAAA
                   pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
+                  issuer: shop.example
+                  start: 1700003600
+                  expiry: 1700007200
+                  payload:
+                    lifetime: 3600
+                    key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+                    cert:
+                      pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
+                      issuer: example.com
+                      api: api
+                      start: 1700000000
+                      expiry: 1700086400
+                      payload:
+                        domain: shop.example
+                        until: 1893456000
+                        cert: ["age_18-20"]
+                        permit: ["*"]
+                      sig: AAAA
                   sig: AAAA
       responses:
         "201":
@@ -275,7 +276,7 @@ paths:
                   summary: the user key is not a secure TXT under the domain
                   value:
                     error: user_key_not_signed
-                    message: the user key did not validate under payload.domain
+                    message: the user key did not validate under issuer
                 signature:
                   summary: the request signature did not verify
                   value:
@@ -301,8 +302,8 @@ paths:
       operationId: ackCert
       summary: Publish a cert key after the app proves it holds it
       description: |
-        Posted to this service with the signed cert. `pubkey` and `sig`
-        are a single-use key published under `payload.domain`, checked
+        Posted to this service as a Signed Object. `pubkey` and `sig`
+        are a single-use key published under `issuer`, checked
         with the same DNSSEC walk as refresh and revoke. Clients must
         not follow a redirect. This operation never responds with one.
 
@@ -327,6 +328,27 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/AckRequest"
+            examples:
+              ack:
+                summary: Ack with a holder Signed Object
+                value:
+                  pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
+                  issuer: shop.example
+                  start: 1700000000
+                  expiry: 1700003600
+                  payload:
+                    cert:
+                      pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
+                      issuer: example.com
+                      api: api
+                      start: 1700000000
+                      expiry: 1700086400
+                      payload:
+                        domain: shop.example
+                        until: 1893456000
+                        cert: ["age_18-20"]
+                      sig: AAAA
+                  sig: AAAA
       responses:
         "200":
           description: |
@@ -362,7 +384,7 @@ paths:
 
         Authentication matches refresh: the old cert must be one this
         issuer signed, and `sig` must validate under a single-use key
-        published at `payload.domain`. There is no `lifetime` and no
+        published at `issuer`. There is no `lifetime` and no
         `reqid`. No new cert is issued.
 
         Revocation deletes the key TXT immediately: the cert's name
@@ -388,6 +410,27 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/RevokeRequest"
+            examples:
+              revoke:
+                summary: Revoke with a holder Signed Object
+                value:
+                  pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
+                  issuer: shop.example
+                  start: 1700003600
+                  expiry: 1700007200
+                  payload:
+                    cert:
+                      pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
+                      issuer: example.com
+                      api: api
+                      start: 1700000000
+                      expiry: 1700086400
+                      payload:
+                        domain: shop.example
+                        until: 1893456000
+                        cert: ["age_18-20"]
+                      sig: AAAA
+                  sig: AAAA
       responses:
         "200":
           description: |
@@ -452,23 +495,15 @@ components:
       required: [payload, key]
       description: |
         `payload` is required and is copied into the cert unchanged.
-        `payload.domain` is mandatory. `payload.until` is mandatory when
+        `payload.domain` and `payload.until` are mandatory when
         `payload.cert` is a non-empty list, and optional otherwise.
         The issuer does not change `until`. When it is set, it caps `expiry`.
       properties:
-        alg:
-          type: string
-          description: |
-            Optional. Algorithm of `key`.
-            Absent means `ES384`. `ES256` is for a key held in phone hardware.
-            Any other value is rejected with error `unsupported_alg`.
-            Not copied into the cert.
-          examples: ["ES384", "ES256"]
         key:
           type: string
           description: |
-            Required. Standard base64 of the SPKI DER the app generated.
-            The curve must match `alg`. Not copied into the cert.
+            Required. Standard base64 of the ES384 SPKI DER the app generated.
+            Not copied into the cert.
             The TXT published after ack carries this public key.
           examples: ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"]
         lifetime:
@@ -522,20 +557,35 @@ components:
 
     AckRequest:
       type: object
-      required: [cert, pubkey, sig]
       additionalProperties: false
+      required: [pubkey, issuer, start, expiry, payload, sig]
+      description: |
+        A Signed Object. `issuer` is the domain the holder's key is published under.
+        `expiry` is at most one hour after `start`.
+        `payload.cert` is the cert being acked, including `sig`.
       properties:
-        cert:
-          $ref: "#/components/schemas/Cert"
         pubkey:
           type: string
-          description: |
-            Relative name of a single-use key published under `payload.domain`.
+          description: Relative single-use key name. The first label is a 4×8 id.
+        issuer:
+          type: string
+          description: Domain that key is published under. The cert's `payload.domain` when it has one.
+        start:
+          type: integer
+        expiry:
+          type: integer
+        payload:
+          type: object
+          additionalProperties: false
+          required: [cert]
+          properties:
+            cert:
+              $ref: "#/components/schemas/Cert"
         sig:
           type: string
           description: |
-            Standard base64 of raw `r || s` over the JCS of this request
-            with `sig` removed. The algorithm is the one in that key's TXT.
+            Standard base64 of raw `r || s` over the JCS of this object
+            with `sig` removed. ES384.
 
     Cert:
       type: object
@@ -586,7 +636,7 @@ components:
           $ref: "#/components/schemas/Payload"
         sig:
           type: string
-          pattern: "^[A-Za-z0-9+/]+=*$"
+          pattern: "^[A-Za-z0-9+/]*={0,2}$"
           description: |
             Standard base64 of raw `r || s` (48 bytes + 48 bytes).
             P-384 with SHA-384. Not DER. Not base64url.
@@ -595,10 +645,10 @@ components:
     Payload:
       type: object
       additionalProperties: true
-      required: [domain]
       description: |
         Client data, copied unchanged.
-        `domain` is the domain the cert is issued to. ASCII punycode,
+        `domain` is required when `cert` is a non-empty list, and optional
+        otherwise. It is the domain the cert is issued to. ASCII punycode,
         not raw UTF-8. It must decode (IDNA2008, then the builtin
         codec for emoji) and round-trip to the same name, ignoring case.
         `cert` lists what the cert authorises. When present it is a
@@ -660,61 +710,67 @@ components:
     RefreshRequest:
       type: object
       additionalProperties: false
-      required: [cert, pubkey, sig, key]
+      required: [pubkey, issuer, start, expiry, payload, sig]
       description: |
-        Sent directly to the `api` host in `cert`, path `/v1/certs/refresh`.
-        Do not follow a redirect. The signature covers every field except `sig`,
-        canonicalised with JCS. The algorithm comes from the user key's TXT.
+        The same Signed Object as ack. Sent directly to the `api` host in
+        `payload.cert`, path `/v1/certs/refresh`. Do not follow a redirect.
+        `payload.key` is the new cert's ES384 SPKI. `payload.lifetime` is optional.
       properties:
-        cert:
-          $ref: "#/components/schemas/Cert"
         pubkey:
           type: string
-          description: |
-            Relative single-use key name under `cert.payload.domain`.
-            The first label is a 4×8 id.
           examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z"]
+        issuer:
+          type: string
+        start:
+          type: integer
+        expiry:
+          type: integer
+        payload:
+          type: object
+          additionalProperties: false
+          required: [cert, key]
+          properties:
+            cert:
+              $ref: "#/components/schemas/Cert"
+            key:
+              type: string
+              description: Standard base64 ES384 SPKI for the new cert. Not copied into the cert.
+            lifetime:
+              type: integer
+              description: |
+                Optional. Whole seconds, from `min_lifetime` to `max_lifetime`.
+                Omitted means `cert_default_lifetime` when the copied payload has a
+                non-empty `cert` list, otherwise `non_cert_default_lifetime`.
+              examples: [3600]
         sig:
           type: string
-          description: |
-            Standard base64 of raw `r || s` under the user key.
-            `ES256` is 32 plus 32 bytes. `ES384` is 48 plus 48 bytes.
-        lifetime:
-          type: integer
-          description: |
-            Optional. Whole seconds, from `min_lifetime` to `max_lifetime`.
-            Omitted means `cert_default_lifetime` when the copied payload has a
-            non-empty `cert` list, otherwise `non_cert_default_lifetime`.
-            Not copied into the new cert.
-            `expiry` is still capped at `payload.until` when that is set.
-          examples: [3600]
-        key:
-          type: string
-          description: |
-            Required. Standard base64 SPKI for the new cert.
-            Absent `alg` means ES384. Not copied into the cert.
-        alg:
-          type: string
-          description: |
-            Optional algorithm of `key`. Absent means `ES384`.
-            `ES256` or `ES384`. Not copied into the cert.
+          description: Standard base64 of raw `r || s`, 48 plus 48 bytes, ES384.
 
     RevokeRequest:
       type: object
       additionalProperties: false
-      required: [cert, pubkey, sig]
+      required: [pubkey, issuer, start, expiry, payload, sig]
       description: |
-        Sent directly to the `api` host in `cert`, path `/v1/certs/revoke`.
-        Do not follow a redirect. The signature covers every field except `sig`.
+        The same Signed Object as ack. `payload` holds only `cert`.
+        Sent directly to the `api` host in that cert, path `/v1/certs/revoke`.
       properties:
-        cert:
-          $ref: "#/components/schemas/Cert"
         pubkey:
           type: string
-          description: Relative single-use key name under `cert.payload.domain`.
+        issuer:
+          type: string
+        start:
+          type: integer
+        expiry:
+          type: integer
+        payload:
+          type: object
+          additionalProperties: false
+          required: [cert]
+          properties:
+            cert:
+              $ref: "#/components/schemas/Cert"
         sig:
           type: string
-          description: Standard base64 of raw `r || s` under the user key.
 
     Error:
       type: object
@@ -723,9 +779,8 @@ components:
         error:
           type: string
           description: |
-            `unsupported_alg` when `alg` is set and is not `ES256` or `ES384`.
             `lifetime_out_of_range` when `lifetime` is outside `min_lifetime`..`max_lifetime`.
-            `missing_domain` when `payload.domain` is absent.
+            `missing_domain` when `payload.cert` is a non-empty list and `payload.domain` is absent.
             `missing_until` when `payload.cert` is a non-empty list and `payload.until` is absent.
             `bad_domain` when `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form.
             `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
@@ -735,12 +790,12 @@ components:
             `not_a_list` when `cert` or `permit` is present and is not a list of strings.
             `not_our_cert` when a refresh cert was not signed by this server.
             `cert_key_invalid` when the cert's published key did not validate.
-            `user_key_not_signed` when the user key has no secure TXT under `payload.domain`.
+            `user_key_not_signed` when the user key has no secure TXT under `issuer`.
             `bad_signature` when the refresh signature did not verify.
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
             `bad_request` for other refusals, including `payload.req`.
             `payload_too_large` when the body exceeds 8192 bytes.
-          examples: ["unsupported_alg"]
+          examples: ["missing_domain"]
         message:
           type: string
 

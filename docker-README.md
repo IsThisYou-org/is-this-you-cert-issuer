@@ -25,9 +25,9 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
 
-`payload.domain` must be ASCII punycode and have a DS that validates from the IANA root, or from a Handshake TLD anchor. A payload with a non-empty `cert` list must include `payload.until`, the contract end in Unix seconds. `expiry` is not after that. When `cert` is absent or empty, `until` is optional and an omitted `lifetime` is one hour.
+A payload with a non-empty `cert` list must include `payload.domain` and `payload.until`. `domain` is ASCII punycode and must have a DS that validates from the IANA root, or from a Handshake TLD anchor. `until` is the contract end in Unix seconds. `expiry` is not after that. When `cert` is absent or empty, `domain` and `until` are optional and an omitted `lifetime` is one hour.
 
-The request includes `key`, standard base64 of the SPKI the app generated. The response is the cert, with no signature and no private key. The app adds `sig`. The TXT is not published until `POST /v1/certs/ack`, which is signed by a single-use key under `payload.domain` in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
+The request includes `key`, standard base64 of the SPKI the app generated. The response is the cert, with no signature and no private key. The app adds `sig`. The TXT is not published until `POST /v1/certs/ack`, a Signed Object whose key is published under `issuer`, in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
 
 Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `max_lifetime` plus `refresh_grace`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`.
 
@@ -39,7 +39,7 @@ TXT at the Key FQDN. Two strings:
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
+`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). Every signature is ES384, P-384, SHA-384, algorithm 14. Ack, refresh, and revoke are Signed Objects: `pubkey`, `issuer`, `start`, `expiry` (at most one hour after `start`), `payload`, and `sig`. `issuer` is the domain the holder's key is published under.
 
 The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `refresh_grace` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect. A revoked cert cannot be refreshed.
 

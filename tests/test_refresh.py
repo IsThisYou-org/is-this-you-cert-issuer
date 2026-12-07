@@ -8,7 +8,6 @@ import pytest
 import dns.rdata
 import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
 from cert_issuer.app import create_app
@@ -20,12 +19,11 @@ from cert_issuer.issue import (
     refresh_cert,
     revoke_cert,
 )
-from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
+from cert_issuer.record import ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import app_key, claim, issued, settings, signed_ds
+from tests.helpers import app_key, claim, issued, proof, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -44,7 +42,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     )
     assert cert["api"] == "shop"
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     domain = cert["payload"]["domain"]
 
@@ -58,9 +56,16 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     _private, spki, _alg = app_key()
-    body = {"cert": cert, "pubkey": user_name, "lifetime": 30, "key": spki}
-    body["sig"] = _sign(user, ALGORITHMS["ES256"], body)
-    refreshed, new_job = refresh_cert(body, cfg, now=_NOW + 10, lookup=lookup)
+    refreshed, new_job = refresh_cert(
+        proof(user, user_name, domain, {
+            "cert": cert,
+            "lifetime": 30,
+            "key": spki
+        }, _NOW + 10),
+        cfg,
+        now=_NOW + 10,
+        lookup=lookup,
+    )
 
     assert refreshed["pubkey"] != cert["pubkey"]
     assert refreshed["api"] == cfg.api
@@ -74,8 +79,9 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     assert "reqid" not in refreshed
     assert decode_job(Path("job"), new_job).expires_at == refreshed["expiry"] + cfg.refresh_grace
 
-    request = _request(user, user_name, cert, lifetime=100)
-    capped, _job = refresh_cert(request, cfg, now=_NOW + 1_000_000 - 5, lookup=lookup)
+    when = _NOW + 1_000_000 - 5
+    request = _request(user, user_name, cert, lifetime=100, now=when)
+    capped, _job = refresh_cert(request, cfg, now=when, lookup=lookup)
     assert capped["expiry"] == cert["payload"]["until"]
     assert capped["api"] == "api"
 
@@ -83,7 +89,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
 def test_refresh_before_expiry_reads_the_live_name(tmp_path):
     cfg = settings(tmp_path, refresh_grace=80)
     cert, job = issued({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     seen = []
     refresh_cert(
@@ -113,7 +119,7 @@ def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
     assert cert["expiry"] == _NOW + 40
     assert decode_job(Path("job"), job).expires_at == cert["expiry"] + grace
     assert decode_job(Path("job"), job).document["expired"]["name"].startswith("exp-")
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     seen = []
     expired = expired_key_name(cert["pubkey"], cert["issuer"])
@@ -135,7 +141,7 @@ def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
 def test_refresh_of_an_expired_cert_ignores_the_live_name(tmp_path):
     cfg = settings(tmp_path, refresh_grace=80)
     cert, job = issued({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     live = full_key_name(cert["pubkey"], cert["issuer"])
     with pytest.raises(IssueError) as caught:
@@ -161,10 +167,12 @@ def test_refresh_after_grace_is_refused(tmp_path):
         now=_NOW,
         lookup=signed_ds,
     )
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
 
-    def gone(_name, _rrtype):
+    def gone(name, rrtype):
+        if name == f"{user_name}.{cert['payload']['domain']}" and rrtype == "TXT":
+            return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
@@ -191,7 +199,7 @@ def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
         lookup=signed_ds,
     )
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     seen = []
     result = revoke_cert(
@@ -213,7 +221,9 @@ def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
     run_once(cfg.spool_dir, cfg.live_dir, send, now=cert["expiry"] - 5)
     assert calls == ["add", "delete"]
 
-    def gone(_name, _rrtype):
+    def gone(name, rrtype):
+        if name == f"{user_name}.{cert['payload']['domain']}" and rrtype == "TXT":
+            return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
@@ -241,7 +251,7 @@ def test_revoke_during_grace_reads_the_expired_name(tmp_path):
 
     run_once(cfg.spool_dir, cfg.live_dir, send, now=_NOW)
     run_once(cfg.spool_dir, cfg.live_dir, send, now=cert["expiry"])
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     seen = []
     expired = expired_key_name(cert["pubkey"], cert["issuer"])
@@ -252,7 +262,7 @@ def test_revoke_during_grace_reads_the_expired_name(tmp_path):
         now=cert["expiry"] + 1,
     )
     assert result == {"pubkey": cert["pubkey"]}
-    assert seen[0] == expired
+    assert expired in seen
     live_path = next(cfg.live_dir.iterdir())
     stored = decode_job(live_path, live_path.read_bytes())
     assert stored.expires_at == 0
@@ -266,11 +276,18 @@ def test_refresh_after_until_is_refused(tmp_path):
         now=_NOW,
         lookup=signed_ds,
     )
-    lookup = _issuer_only(cert, job)
-    user = ec.generate_private_key(ec.SECP256R1())
+    issuer_lookup = _issuer_only(cert, job)
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
+    when = _NOW + 100
+
+    def lookup(name, rrtype):
+        if name == f"{user_name}.{cert['payload']['domain']}" and rrtype == "TXT":
+            return _rows(_user_txt(user.public_key()))
+        return issuer_lookup(name, rrtype)
+
     with pytest.raises(IssueError) as caught:
-        refresh_cert(_request(user, user_name, cert), cfg, now=_NOW + 100, lookup=lookup)
+        refresh_cert(_request(user, user_name, cert, now=when), cfg, now=when, lookup=lookup)
     assert caught.value.status == 400
     assert caught.value.error == "contract_expired"
 
@@ -278,7 +295,7 @@ def test_refresh_after_until_is_refused(tmp_path):
 def test_bad_user_signature_and_missing_user_key(tmp_path):
     cfg = settings(tmp_path)
     cert, job = issued({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     domain = cert["payload"]["domain"]
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
@@ -311,29 +328,41 @@ def test_bad_user_signature_and_missing_user_key(tmp_path):
 def test_a_cert_from_somewhere_else_is_refused(tmp_path):
     cfg = settings(tmp_path)
     seen = []
+    user = ec.generate_private_key(ec.SECP384R1())
+    user_name = generate("user.example", _NOW)
+    foreign = {
+        "issuer": "other.example",
+        "pubkey": "nope",
+        "api": "api",
+        "start": _NOW,
+        "expiry": _NOW + 10,
+        "payload": {
+            "domain": "signed.example",
+            "cert": ["age_18-20"],
+            "until": _NOW + 100
+        },
+        "sig": "AA",
+    }
 
     def lookup(name, rrtype):
-        seen.append(name)
-        return signed_ds(name, rrtype)
+        seen.append((name, rrtype))
+        if name == f"{user_name}.signed.example" and rrtype == "TXT":
+            return _rows(_user_txt(user.public_key()))
+        if rrtype == "DS":
+            return signed_ds(name, rrtype)
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
-        refresh_cert(
-            {
-                "cert": {
-                    "issuer": "other.example",
-                    "pubkey": "nope",
-                    "sig": "AA"
-                },
-                "pubkey": "nope",
-                "sig": "AA"
-            },
-            cfg,
-            now=_NOW,
-            lookup=lookup,
-        )
+        refresh_cert(proof(user, user_name, "signed.example", {
+            "cert": foreign,
+            "key": "AAAA"
+        }, _NOW),
+                     cfg,
+                     now=_NOW,
+                     lookup=lookup)
     assert caught.value.status == 400
     assert caught.value.error == "not_our_cert"
-    assert seen == []
+    assert all(name != "other.example" for name, _rrtype in seen)
 
 
 def test_refresh_http_is_not_a_redirect(tmp_path):
@@ -348,7 +377,7 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
         now=issued_at,
         lookup=signed_ds,
     )
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", issued_at)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
     domain = cert["payload"]["domain"]
@@ -364,7 +393,10 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
 
     app = create_app(cfg, check_dns=lambda: True, lookup=lookup)
     client = app.test_client()
-    response = client.post("/v1/certs/refresh", json=_request(user, user_name, cert, lifetime=20))
+    response = client.post(
+        "/v1/certs/refresh",
+        json=_request(user, user_name, cert, lifetime=20, now=int(__import__("time").time())),
+    )
     assert response.status_code == 201
     assert response.headers.get("Location") is None
     body = response.get_json()
@@ -379,22 +411,15 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert slash.status_code == 400
 
 
-def _request(user, user_name, cert, lifetime=None, new_key=True):
-    body = {"cert": cert, "pubkey": user_name}
+def _request(user, user_name, cert, lifetime=None, new_key=True, now=_NOW):
+    payload = {"cert": cert}
     if new_key:
         _private, spki, _alg = app_key()
-        body["key"] = spki
+        payload["key"] = spki
     if lifetime is not None:
-        body["lifetime"] = lifetime
-    body["sig"] = _sign(user, ALGORITHMS["ES256"], {key: value for key, value in body.items() if key != "sig"})
-    return body
-
-
-def _sign(private_key, alg, obj) -> str:
-    der_sig = private_key.sign(canonicalize(obj), ec.ECDSA(alg.hash()))
-    part_r, part_s = decode_dss_signature(der_sig)
-    raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
-    return base64.b64encode(raw).decode("ascii")
+        payload["lifetime"] = lifetime
+    domain = cert["payload"].get("domain", "signed.example")
+    return proof(user, user_name, domain, payload, now)
 
 
 def _asking(seen, cert, job, user, user_name, issuer_name):
@@ -446,7 +471,7 @@ def _public_key(job, full_name):
 def _user_txt(public_key):
     der = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     encoded = base64.b64encode(der).decode("ascii")
-    presentation = f'"ES256" "{encoded}"'
+    presentation = f'"ES384" "{encoded}"'
     return dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.TXT, presentation)
 
 

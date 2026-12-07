@@ -24,11 +24,10 @@ def _client(tmp_path, lookup=None, **overrides):
 
 def test_issue_over_http(tmp_path):
     client, app = _client(tmp_path)
-    _private, spki, _alg = app_key("ES256")
+    _private, spki, _alg = app_key()
     response = client.post(
         "/v1/certs",
         json={
-            "alg": "ES256",
             "key": spki,
             "lifetime": 120,
             "payload": _claim(cert=["age_18-20"], permit=["shop.example"], color="#336699", label="Age"),
@@ -51,21 +50,14 @@ def test_issue_over_http(tmp_path):
     assert (app.config["settings"].pending_dir / cert["pubkey"].split(".", 1)[0]).is_file()
 
 
-def test_unsupported_alg_is_json(tmp_path):
+def test_an_algorithm_field_is_rejected(tmp_path):
     client, app = _client(tmp_path)
-    response = client.post("/v1/certs", json={"alg": "RS256", "payload": _claim()})
+    response = client.post("/v1/certs", json={"alg": "ES256", "payload": _claim()})
     assert response.status_code == 400
     body = response.get_json()
-    assert body["error"] == "unsupported_alg"
-    assert "ES256" in body["message"]
+    assert body["error"] == "bad_request"
+    assert "alg" in body["message"]
     assert pending(app.config["settings"].spool_dir) == []
-
-
-def test_wrong_case_alg(tmp_path):
-    client, _app = _client(tmp_path)
-    response = client.post("/v1/certs", json={"alg": "es256", "payload": _claim()})
-    assert response.status_code == 400
-    assert response.get_json()["error"] == "unsupported_alg"
 
 
 def test_lifetime_out_of_range(tmp_path):

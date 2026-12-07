@@ -61,12 +61,25 @@ def issued(body, settings, now=None, lookup=None):
     """Issue with an app-supplied public key and return the cert the app would sign."""
 
     prepared = dict(body)
-    alg_name = prepared.get("alg", "ES384")
-    private, spki, alg = app_key(alg_name)
+    prepared.pop("alg", None)
+    private, spki, alg = app_key()
     prepared["key"] = spki
-    prepared["alg"] = alg_name
     cert, job = issue_cert(prepared, settings, now=now, lookup=lookup)
     return sign_cert(private, alg, cert), job
+
+
+def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: int = 3600) -> dict:
+    """A phone Signed Object. ``issuer`` is the domain the key is published under."""
+
+    body = {
+        "pubkey": pubkey,
+        "issuer": issuer,
+        "start": now,
+        "expiry": now + window,
+        "payload": payload,
+    }
+    body["sig"] = sign_cert(private, ALGORITHMS["ES384"], body)["sig"]
+    return body
 
 
 def settings(tmp_path, **overrides) -> Settings:

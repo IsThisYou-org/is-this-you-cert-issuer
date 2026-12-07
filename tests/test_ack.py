@@ -9,18 +9,15 @@ import dns.rdata
 import dns.rdatatype
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from cert_issuer.app import create_app
 from cert_issuer.issue import IssueError, ack_cert, full_key_name
-from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.pending import ACK_WINDOW, PendingStore
-from cert_issuer.record import ALGORITHMS
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import app_key, claim, issued, settings, sign_cert, signed_ds
+from tests.helpers import app_key, claim, issued, proof, settings, sign_cert, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -50,7 +47,8 @@ def test_ack_in_time_publishes_and_repeat_is_harmless(tmp_path):
 
 def test_late_ack_is_rejected_and_dropped(tmp_path):
     cfg = settings(tmp_path)
-    client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
+    user, user_name, lookup = _domain_key()
+    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
     _private, spki, _alg = app_key()
     cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
     path = cfg.pending_dir / cert["pubkey"].split(".", 1)[0]
@@ -58,8 +56,7 @@ def test_late_ack_is_rejected_and_dropped(tmp_path):
     stored["issued_at"] = _NOW - ACK_WINDOW - 1
     path.write_text(json.dumps(stored), encoding="utf-8")
 
-    user = ec.generate_private_key(ec.SECP256R1())
-    late = client.post("/v1/certs/ack", json=_proof(user, generate("user.example", _NOW), cert))
+    late = client.post("/v1/certs/ack", json=_proof(user, user_name, cert))
     assert late.status_code == 400
     assert late.get_json()["error"] == "ack_late"
     assert not path.exists()
@@ -137,18 +134,34 @@ def test_sweep_drops_an_expired_entry(tmp_path):
     assert list(cfg.pending_dir.iterdir()) == []
 
 
+def test_signed_object_window(tmp_path):
+    cfg = settings(tmp_path)
+    user = ec.generate_private_key(ec.SECP384R1())
+    name = generate("user.example", _NOW)
+    long = proof(user, name, "signed.example", {"cert": {}}, _NOW, window=3601)
+    with pytest.raises(IssueError) as caught:
+        ack_cert(long, cfg, lookup=signed_ds, now=_NOW)
+    assert "one hour" in str(caught.value)
+
+    stale = proof(user, name, "signed.example", {"cert": {}}, _NOW - 120, window=60)
+    with pytest.raises(IssueError) as caught:
+        ack_cert(stale, cfg, lookup=signed_ds, now=_NOW)
+    assert "expired" in str(caught.value)
+
+
 def test_ack_library_clock_rejects_a_late_request(tmp_path):
     cfg = settings(tmp_path)
     client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
     _private, spki, _alg = app_key()
     cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
-    user = ec.generate_private_key(ec.SECP256R1())
+    user, user_name, lookup = _domain_key()
+    late = int(cert["start"]) + ACK_WINDOW + 1
     with pytest.raises(IssueError) as caught:
         ack_cert(
-            _proof(user, generate("user.example", _NOW), cert),
+            _proof(user, user_name, cert, now=late),
             cfg,
-            lookup=signed_ds,
-            now=int(cert["start"]) + ACK_WINDOW + 1,
+            lookup=lookup,
+            now=late,
         )
     assert caught.value.error == "ack_late"
 
@@ -191,7 +204,7 @@ def _payload():
 
 
 def _domain_key(cert=None, job=None):
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     domain = "signed.example"
     issuer_rows = None
@@ -207,7 +220,7 @@ def _domain_key(cert=None, job=None):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
         if name == f"{user_name}.{domain}" and rrtype == "TXT":
-            return [["ES256", _user_spki(user)]]
+            return [["ES384", _user_spki(user)]]
         if issuer_name is not None and name == issuer_name and rrtype == "TXT":
             return [issuer_rows]
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
@@ -215,23 +228,19 @@ def _domain_key(cert=None, job=None):
     return user, user_name, lookup
 
 
-def _proof(user, user_name, cert, key=None, lifetime=None):
-    body = {"cert": cert, "pubkey": user_name}
+def _proof(user, user_name, cert, key=None, lifetime=None, now=None):
+    import time
+
+    stamp = int(time.time()) if now is None else now
+    payload = {"cert": cert}
     if key is not None:
-        body["key"] = key
+        payload["key"] = key
     if lifetime is not None:
-        body["lifetime"] = lifetime
-    body["sig"] = _sign(user, body)
-    return body
-
-
-def _sign(private_key, obj) -> str:
-    alg = ALGORITHMS["ES256"]
-    covered = {key: value for key, value in obj.items() if key != "sig"}
-    der_sig = private_key.sign(canonicalize(covered), ec.ECDSA(alg.hash()))
-    part_r, part_s = decode_dss_signature(der_sig)
-    raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
-    return base64.b64encode(raw).decode("ascii")
+        payload["lifetime"] = lifetime
+    domain = "signed.example"
+    if isinstance(cert, dict) and isinstance(cert.get("payload"), dict) and "domain" in cert["payload"]:
+        domain = cert["payload"]["domain"]
+    return proof(user, user_name, domain, payload, stamp)
 
 
 def _user_spki(private_key) -> str:

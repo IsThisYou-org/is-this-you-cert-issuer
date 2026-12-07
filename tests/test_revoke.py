@@ -8,18 +8,16 @@ import dns.rdata
 import dns.rdatatype
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
 from cert_issuer.app import create_app
 from cert_issuer.despool import run_once
 from cert_issuer.issue import IssueError, full_key_name, revoke_cert
-from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
+from cert_issuer.record import ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, issued, settings, signed_ds
+from tests.helpers import claim, issued, proof, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -28,7 +26,7 @@ def test_revoke_queues_the_expiry_delete(tmp_path):
     cfg = settings(tmp_path)
     cert, job = issued({"lifetime": 90, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -61,12 +59,14 @@ def test_revoke_of_a_missing_key_is_refused(tmp_path):
     cert, job = issued({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     path = submit(cfg.spool_dir, job)
     before = path.read_bytes()
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
 
     def lookup(name, rrtype):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
+        if name == f"{user_name}.{cert['payload']['domain']}" and rrtype == "TXT":
+            return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
@@ -81,7 +81,7 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
     issued_at = 4_000_000_000 - 10_000
     cert, job = issued({"payload": claim(now=issued_at, until=4_000_000_000)}, cfg, now=issued_at, lookup=signed_ds)
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP256R1())
+    user = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", issued_at)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -95,7 +95,8 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    response = client.post("/v1/certs/revoke", json=_request(user, user_name, cert))
+    response = client.post("/v1/certs/revoke",
+                           json=_request(user, user_name, cert, now=int(__import__("time").time())))
     assert response.status_code == 200
     assert response.headers.get("Location") is None
     assert response.get_json()["pubkey"] == cert["pubkey"]
@@ -104,18 +105,9 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
     assert slash.status_code not in (301, 302, 303, 307, 308)
 
 
-def _request(user, user_name, cert):
-    body = {"cert": cert, "pubkey": user_name}
-    body["sig"] = _sign(user, body)
-    return body
-
-
-def _sign(private_key, obj) -> str:
-    alg = ALGORITHMS["ES256"]
-    der_sig = private_key.sign(canonicalize(obj), ec.ECDSA(alg.hash()))
-    part_r, part_s = decode_dss_signature(der_sig)
-    raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
-    return base64.b64encode(raw).decode("ascii")
+def _request(user, user_name, cert, now=_NOW):
+    domain = cert["payload"].get("domain", "signed.example")
+    return proof(user, user_name, domain, {"cert": cert}, now)
 
 
 def _public_key(job, full_name):
@@ -132,7 +124,7 @@ def _public_key(job, full_name):
 def _user_txt(public_key):
     der = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     encoded = base64.b64encode(der).decode("ascii")
-    return dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.TXT, f'"ES256" "{encoded}"')
+    return dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.TXT, f'"ES384" "{encoded}"')
 
 
 def _rows(rdata):

@@ -5,9 +5,9 @@ in the request ``key`` field, and never generates or stores a private
 key. The returned cert has no ``sig``. The app adds ``sig`` with its
 key. The TXT is not published until ``POST /v1/certs/ack``.
 
-A refresh or ack presents a signature from a single-use key published
-under ``payload.domain``. The issuer keeps no cert store. The new key
-waits for its own ack.
+Ack, refresh, and revoke are Signed Objects. The signature is from a
+single-use key published under the object's ``issuer``. The issuer
+keeps no cert store. The new key waits for its own ack.
 """
 
 from __future__ import annotations
@@ -54,12 +54,14 @@ from cert_issuer.spool import decode_job, encode_job, pending, queue_delete, sub
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
-_TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api", "key"})
-# Refresh fields. ``lifetime`` is optional. ``key`` is the new cert's public key.
-# There is no request id.
-_REFRESH_FIELDS = frozenset({"cert", "pubkey", "sig", "lifetime", "key", "alg"})
-_REVOKE_FIELDS = frozenset({"cert", "pubkey", "sig"})
-_ACK_FIELDS = _REVOKE_FIELDS
+# The app's key is always ES384. There is no algorithm field.
+_TOP_LEVEL = frozenset({"payload", "lifetime", "api", "key"})
+# Ack, refresh, and revoke are Signed Objects. The same fields, one check.
+_SIGNED_FIELDS = frozenset({"pubkey", "issuer", "start", "expiry", "payload", "sig"})
+_ACK_PAYLOAD = frozenset({"cert"})
+_REFRESH_PAYLOAD = frozenset({"cert", "key", "lifetime"})
+# A phone Signed Object lives at most one hour.
+_SIGNED_WINDOW = 3600
 # When present, these payload fields are lists of strings. Not rewritten.
 _LIST_FIELDS = ("cert", "permit")
 _HTTPS = "https://"
@@ -91,7 +93,6 @@ def issue_cert(
     unknown = sorted(key for key in body if key not in _TOP_LEVEL)
     if unknown:
         raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
-    _check_alg(body)
     start = _clock(now)
     api = _cert_api(body, settings)
     payload, until = _payload(body, start, _lookup(settings, lookup))
@@ -130,11 +131,14 @@ def refresh_cert(
     """
 
     start = _clock(now)
-    old, resolve = _presented_cert(body, settings, lookup, _REFRESH_FIELDS, start)
+    resolve = _lookup(settings, lookup)
+    signed = _signed_request(body, resolve, start)
+    _payload_fields(signed, _REFRESH_PAYLOAD)
+    old = _old_cert(signed["payload"]["cert"], settings, resolve, start)
+    _same_holder(signed, old)
     until = _read_until(old["payload"], start, required=_is_cert(old["payload"]))
-    _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
-    lifetime = _lifetime(body, settings, _default_lifetime(settings, old["payload"]))
-    alg, public_key = _client_public_key(body)
+    lifetime = _lifetime(signed["payload"], settings, _default_lifetime(settings, old["payload"]))
+    alg, public_key = _client_public_key(signed["payload"])
     return _prepare_new(
         payload=dict(old["payload"]),
         api=settings.api,
@@ -162,8 +166,11 @@ def revoke_cert(
     """
 
     start = _clock(now)
-    old, resolve = _presented_cert(body, settings, lookup, _REVOKE_FIELDS, start)
-    _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
+    resolve = _lookup(settings, lookup)
+    signed = _signed_request(body, resolve, start)
+    _payload_fields(signed, _ACK_PAYLOAD)
+    old = _old_cert(signed["payload"]["cert"], settings, resolve, start)
+    _same_holder(signed, old)
     full = full_key_name(old["pubkey"], settings.issuer)
     if queue_delete((settings.spool_dir, settings.live_dir), full) == 0:
         raise IssueError(400, "cert_key_invalid", "the cert's published key did not validate")
@@ -193,27 +200,21 @@ def ack_cert(
     lookup: Lookup | None = None,
     now: int | None = None,
 ) -> dict:
-    """Publish a pending key after the same proof refresh uses.
+    """Publish a pending key after the same Signed Object refresh uses.
 
-    ``pubkey`` and ``sig`` are a single-use key published under
-    ``payload.domain``. The cert must be the one this server returned,
+    ``issuer`` is the domain the signing key is published under.
+    The cert must be the one this server returned,
     with ``sig`` added by the app's key. A repeat ack of a key that was
     already published succeeds and does not publish again. A key id this
     server did not issue is ``ack_unknown``. An ack more than an hour
     after issue is ``ack_late`` and the pending entry is dropped.
     """
 
-    if not isinstance(body, dict):
-        raise IssueError(400, "bad_request", "JSON body must be an object")
-    unknown = sorted(key for key in body if key not in _ACK_FIELDS)
-    if unknown:
-        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
-    for name in ("cert", "pubkey", "sig"):
-        if name not in body:
-            raise IssueError(400, "bad_request", f"{name} is required")
-    if not isinstance(body["sig"], str) or body["sig"] == "":
-        raise IssueError(400, "bad_request", "sig must be standard base64")
-    cert = body["cert"]
+    stamp = _clock(now)
+    resolve = _lookup(settings, lookup)
+    signed = _signed_request(body, resolve, stamp)
+    _payload_fields(signed, _ACK_PAYLOAD)
+    cert = signed["payload"]["cert"]
     if not isinstance(cert, dict) or not isinstance(cert.get("pubkey"), str):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     if not isinstance(cert.get("payload"), dict):
@@ -221,7 +222,7 @@ def ack_cert(
     label = cert["pubkey"].split(".", 1)[0]
     if decode(label) is None:
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
-    stamp = _clock(now)
+    _same_holder(signed, cert)
     store = PendingStore(settings.pending_dir)
     store.sweep(stamp, keep=label)
     record = store.get(label)
@@ -231,8 +232,6 @@ def ack_cert(
     public_key, job = _pending_key(settings, store, record, label)
     if record is not None and not _same_issued_cert(record.cert, cert):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
-    resolve = _lookup(settings, lookup)
-    _verify_user(body, _user_key_name(body["pubkey"], cert["payload"]["domain"]), resolve)
     if not isinstance(public_key, ec.EllipticCurvePublicKey) or not _cert_signed_by(cert, public_key):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     if job is not None:
@@ -241,6 +240,65 @@ def ack_cert(
     elif record is not None and record.acked and stamp > record.issued_at + ACK_WINDOW:
         store.delete(label)
     return {"pubkey": cert["pubkey"]}
+
+
+def _signed_request(body: object, lookup, now: int) -> dict:
+    """One Signed Object, used by ack, refresh, and revoke.
+
+    The phone sets ``pubkey``, ``issuer``, ``start``, ``expiry``,
+    ``payload``, and ``sig``. ``issuer`` is the domain the signing key
+    is published under. ``expiry`` is at most one hour after ``start``.
+    """
+
+    if not isinstance(body, dict):
+        raise IssueError(400, "bad_request", "JSON body must be an object")
+    unknown = sorted(key for key in body if key not in _SIGNED_FIELDS)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    for name in ("pubkey", "issuer", "start", "expiry", "payload", "sig"):
+        if name not in body:
+            raise IssueError(400, "bad_request", f"{name} is required")
+    if not isinstance(body["sig"], str) or body["sig"] == "":
+        raise IssueError(400, "bad_request", "sig must be standard base64")
+    if not isinstance(body["payload"], dict):
+        raise IssueError(400, "bad_request", "payload must be an object")
+    start = body["start"]
+    expiry = body["expiry"]
+    if isinstance(start, bool) or not isinstance(start, int) or isinstance(expiry,
+                                                                           bool) or not isinstance(expiry, int):
+        raise IssueError(400, "bad_request", "start and expiry must be whole numbers of Unix seconds")
+    if expiry <= start:
+        raise IssueError(400, "bad_request", "expiry must be after start")
+    if expiry - start > _SIGNED_WINDOW:
+        raise IssueError(400, "bad_request", "expiry must be at most one hour after start")
+    if now >= expiry:
+        raise IssueError(400, "bad_request", "the signed object has expired")
+    if not isinstance(body["issuer"], str):
+        raise IssueError(400, "bad_request", "issuer must be the domain the signing key is published under")
+    try:
+        _hostname(body["issuer"], "issuer")
+    except ConfigError as exc:
+        raise IssueError(400, "bad_request", "issuer must be the domain the signing key is published under") from exc
+    _verify_user(body, _user_key_name(body["pubkey"], body["issuer"]), lookup)
+    return body
+
+
+def _payload_fields(signed: dict, allowed: frozenset) -> None:
+    if "cert" not in signed["payload"]:
+        raise IssueError(400, "bad_request", "payload.cert is required")
+    unknown = sorted(key for key in signed["payload"] if key not in allowed)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+
+
+def _same_holder(signed: dict, cert: dict) -> None:
+    """When the cert names a domain, the signing key is published there."""
+
+    payload = cert.get("payload")
+    if not isinstance(payload, dict) or "domain" not in payload:
+        return
+    if signed["issuer"] != payload["domain"]:
+        raise IssueError(400, "bad_request", "issuer must be the holder's payload.domain")
 
 
 def revoke_pending(
@@ -259,7 +317,10 @@ def revoke_pending(
 
     if not isinstance(body, dict):
         return None
-    cert = body.get("cert")
+    payload = body.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    cert = payload.get("cert")
     if not isinstance(cert, dict) or not isinstance(cert.get("pubkey"), str):
         return None
     label = cert["pubkey"].split(".", 1)[0]
@@ -269,38 +330,16 @@ def revoke_pending(
     record = store.get(label)
     if record is None or record.acked or record.job is None:
         return None
-    unknown = sorted(key for key in body if key not in _REVOKE_FIELDS)
-    if unknown:
-        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
-    for name in ("cert", "pubkey", "sig"):
-        if name not in body:
-            raise IssueError(400, "bad_request", f"{name} is required")
+    stamp = _clock(now)
+    resolve = _lookup(settings, lookup)
+    signed = _signed_request(body, resolve, stamp)
+    _payload_fields(signed, _ACK_PAYLOAD)
+    cert = signed["payload"]["cert"]
     if not _same_issued_cert(record.cert, cert):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
-    payload = cert.get("payload")
-    if not isinstance(payload, dict):
-        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
-    resolve = _lookup(settings, lookup)
-    _verify_user(body, _user_key_name(body["pubkey"], payload["domain"]), resolve)
+    _same_holder(signed, cert)
     store.delete(label)
     return {"pubkey": cert["pubkey"]}
-
-
-def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset, now: int) -> tuple[dict, object]:
-    """The old cert, after it has been checked as one this server issued."""
-
-    if not isinstance(body, dict):
-        raise IssueError(400, "bad_request", "JSON body must be an object")
-    unknown = sorted(key for key in body if key not in allowed)
-    if unknown:
-        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
-    for name in ("cert", "pubkey", "sig"):
-        if name not in body:
-            raise IssueError(400, "bad_request", f"{name} is required")
-    if not isinstance(body["sig"], str) or body["sig"] == "":
-        raise IssueError(400, "bad_request", "sig must be standard base64")
-    resolve = _lookup(settings, lookup)
-    return _old_cert(body["cert"], settings, resolve, now), resolve
 
 
 def full_key_name(pubkey: str, issuer: str) -> str:
@@ -420,22 +459,18 @@ def _published_job(settings: Settings, key_id: str) -> bytes | None:
 
 
 def _client_public_key(body: dict):
-    """The app's public key. ``alg`` selects the curve. Default is ES384."""
+    """The app's public key. It is always an ES384 SPKI."""
 
-    alg_name = body.get("alg", ISSUER_ALG.name)
-    if alg_name not in ALGORITHMS:
-        names = ", ".join(sorted(ALGORITHMS))
-        raise IssueError(400, "unsupported_alg", f"alg must be one of {names}")
     raw = body.get("key")
     if not isinstance(raw, str) or raw == "":
         raise IssueError(400, "bad_request", "key is required")
-    alg = ALGORITHMS[alg_name]
+    alg = ISSUER_ALG
     try:
         public_key = load_der_public_key(base64.b64decode(raw, validate=True))
     except Exception as exc:
         raise IssueError(400, "bad_request", "key must be standard base64 of an SPKI") from exc
     if not isinstance(public_key, ec.EllipticCurvePublicKey) or public_key.curve.name != alg.curve.name:
-        raise IssueError(400, "bad_request", "key does not match alg")
+        raise IssueError(400, "bad_request", "key must be an ES384 public key")
     return alg, public_key
 
 
@@ -524,14 +559,6 @@ def _api_acceptable(value: str) -> bool:
     return True
 
 
-def _check_alg(body: dict) -> None:
-    if "alg" not in body:
-        return
-    if body["alg"] not in ALGORITHMS:
-        names = ", ".join(sorted(ALGORITHMS))
-        raise IssueError(400, "unsupported_alg", f"alg must be one of {names}")
-
-
 def _is_cert(payload: dict) -> bool:
     """A cert lists what it authorises. An absent or empty list is not one."""
 
@@ -570,10 +597,11 @@ def _expiry(start: int, lifetime: int, until: int | None) -> int:
 
 
 def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
-    """Copy the client payload. ``domain`` is mandatory.
+    """Copy the client payload.
 
-    ``until`` is required when ``cert`` is a non-empty list. Otherwise it
-    is optional. An empty ``cert`` list is kept.
+    ``domain`` and ``until`` are required when ``cert`` is a non-empty
+    list. Otherwise both are optional. An empty ``cert`` list is kept.
+    A ``domain`` that is present is still checked.
     """
 
     if "payload" not in body:
@@ -585,14 +613,16 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
         raise IssueError(400, "bad_request", "payload.req belongs on a challenge, not a cert")
     copied = dict(supplied)
     _check_lists(copied)
-    if "domain" not in copied:
+    cert = _is_cert(copied)
+    if cert and "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
-    try:
-        check_domain(copied["domain"])
-    except DomainError as exc:
-        raise IssueError(400, "bad_domain", str(exc)) from exc
-    until = _read_until(copied, start, required=_is_cert(copied))
-    _require_ds(copied["domain"], lookup)
+    if "domain" in copied:
+        try:
+            check_domain(copied["domain"])
+        except DomainError as exc:
+            raise IssueError(400, "bad_domain", str(exc)) from exc
+        _require_ds(copied["domain"], lookup)
+    until = _read_until(copied, start, required=cert)
     return copied, until
 
 
@@ -662,9 +692,7 @@ def _old_cert(cert: object, settings: Settings, lookup, now: int) -> dict:
         _verify_issuer_key(signed, signature, full, lookup)
     except (TypeError, ValueError) as exc:
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server") from exc
-    if "domain" not in cert["payload"]:
-        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
-    if _is_cert(cert["payload"]) and "until" not in cert["payload"]:
+    if _is_cert(cert["payload"]) and ("domain" not in cert["payload"] or "until" not in cert["payload"]):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     return cert
 
@@ -692,11 +720,11 @@ def _user_key_name(pubkey: object, domain: str) -> str:
     """Key FQDN of the user's single-use key. ``pubkey`` is relative to ``domain``."""
 
     if not isinstance(pubkey, str) or pubkey == "":
-        raise IssueError(400, "bad_request", "pubkey must be a key name under payload.domain")
+        raise IssueError(400, "bad_request", "pubkey must be a key name under issuer")
     try:
         _hostname(pubkey, "pubkey")
     except ConfigError as exc:
-        raise IssueError(400, "bad_request", "pubkey must be a key name under payload.domain") from exc
+        raise IssueError(400, "bad_request", "pubkey must be a key name under issuer") from exc
     label = pubkey.split(".", 1)[0]
     if decode(label) is None:
         raise IssueError(400, "bad_request", "pubkey must name a single-use key")
@@ -712,7 +740,7 @@ def _verify_user(body: dict, full_name: str, lookup: Lookup) -> None:
     try:
         records = _ask(lookup, full_name, "TXT")
     except (LookupError, ApiError) as exc:
-        _raise_walk(exc, code="user_key_not_signed", message="the user key did not validate under payload.domain")
+        _raise_walk(exc, code="user_key_not_signed", message="the user key did not validate under issuer")
     saw_key = False
     for strings in records:
         parsed = _parse_txt_key(strings)
@@ -723,7 +751,7 @@ def _verify_user(body: dict, full_name: str, lookup: Lookup) -> None:
             return
     if saw_key:
         raise IssueError(400, "bad_signature", "the request signature did not verify")
-    raise IssueError(400, "user_key_not_signed", "the user key did not validate under payload.domain")
+    raise IssueError(400, "user_key_not_signed", "the user key did not validate under issuer")
 
 
 _INSECURE = (

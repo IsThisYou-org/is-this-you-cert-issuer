@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-from cryptography.hazmat.primitives.serialization import load_der_public_key
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
 from cert_issuer.config import DEFAULT_REFRESH_GRACE, ConfigError
 from cert_issuer.issue import IssueError, api_url, full_key_name, issue_cert, refresh_url
@@ -18,7 +18,7 @@ from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import ISSUER_ALG, key_ttl
 from cert_issuer.spool import decode_job
-from tests.helpers import claim, issued, settings, signed_ds
+from tests.helpers import app_key, claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -40,7 +40,6 @@ def _issue(tmp_path, body, lookup=None, **overrides):
 
 def test_round_trip_and_record(tmp_path):
     body = _body(
-        alg="ES256",
         lifetime=90,
         payload={
             "domain": "signed.example",
@@ -76,17 +75,17 @@ def test_round_trip_and_record(tmp_path):
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
-    assert len(raw) == 64
+    assert len(raw) == 96
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, full, cert["expiry"], "ES256")
-    assert public_key.curve.name == "secp256r1"
+    public_key = _public_key_from_job(job, full, cert["expiry"], "ES384")
+    assert public_key.curve.name == "secp384r1"
     der = encode_dss_signature(
-        int.from_bytes(raw[:32], "big"),
-        int.from_bytes(raw[32:], "big"),
+        int.from_bytes(raw[:48], "big"),
+        int.from_bytes(raw[48:], "big"),
     )
-    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
+    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
 
 
 def test_expiry_is_the_server_default(tmp_path):
@@ -298,7 +297,7 @@ def test_refresh_lifetime_follows_the_original_payload(tmp_path):
     }
     cert, job = _issue(tmp_path, _body(lifetime=40), **wide)
     cfg = settings(tmp_path, **wide)
-    user_key = ec.generate_private_key(ec.SECP256R1())
+    user_key = ec.generate_private_key(ec.SECP384R1())
     user_name = generate("user.example", _NOW)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -375,19 +374,19 @@ def test_client_api_is_signed_unchanged(tmp_path):
         assert caught.value.error == "trailing_dot"
 
 
-def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
-    for body in (_body(), _body(alg="ES256"), _body(alg="ES384")):
-        cert, _job = _issue(tmp_path, body)
-        assert "alg" not in cert
-        assert ISSUER_ALG.name == "ES384"
-
-
-def test_other_alg_is_rejected(tmp_path):
-    for alg in ("RS256", "es256", "ecdsa-p256", "", None, 256, True):
-        with pytest.raises(IssueError) as caught:
-            issue_cert(_body(alg=alg, key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
-        assert caught.value.status == 400
-        assert caught.value.error == "unsupported_alg"
+def test_the_only_signature_algorithm_is_es384(tmp_path):
+    cert, _job = _issue(tmp_path, _body())
+    assert "alg" not in cert
+    assert ISSUER_ALG.name == "ES384"
+    _private, spki, _alg = app_key()
+    narrow, _job = _issue(tmp_path, _body(key=spki))
+    assert narrow["payload"]["cert"] == ["age_18-20"]
+    p256 = ec.generate_private_key(ec.SECP256R1())
+    der = p256.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    with pytest.raises(IssueError) as caught:
+        issue_cert(_body(key=base64.b64encode(der).decode("ascii")), settings(tmp_path), now=_NOW, lookup=signed_ds)
+    assert caught.value.error == "bad_request"
+    assert "ES384" in str(caught.value)
 
 
 def test_unknown_top_level_key_is_rejected(tmp_path):
@@ -403,7 +402,7 @@ def test_unknown_top_level_key_is_rejected(tmp_path):
         },
         {
             "is-this-you": {
-                "alg": "ES256"
+                "note": "no"
             }
         },
         {
@@ -511,6 +510,13 @@ def test_contract_end_caps_expiry(tmp_path):
     empty, _job = _issue(tmp_path, _body(payload=claim(now=_NOW, cert=[])))
     assert empty["payload"]["cert"] == []
     assert empty["expiry"] == _NOW + 60
+
+    def no_lookup(_name, _rrtype):
+        raise AssertionError("an info request with no domain does not look one up")
+
+    info, _job = _issue(tmp_path, {"payload": {"label": "note"}}, lookup=no_lookup)
+    assert "domain" not in info["payload"]
+    assert info["payload"]["label"] == "note"
 
 
 def test_domain_lookup_and_refusal(tmp_path):
