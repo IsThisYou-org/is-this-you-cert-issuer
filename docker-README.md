@@ -22,8 +22,12 @@ HTTP is port 8080. Put TLS in front.
 ```
 curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -H 'content-type: application/json' \
-  -d '{"lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}'
+  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
+
+`payload.domain` must be ASCII punycode and have a DS that validates from the IANA root, or from a Handshake TLD anchor. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
+
+Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `MAX_LIFETIME` plus `REFRESH_GRACE`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`.
 
 ## Record
 
@@ -35,7 +39,7 @@ TXT at the Key FQDN. Two strings:
 
 `sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
 
-The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `REFRESH_GRACE` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect. A revoked cert cannot be refreshed.
 
 ## Config
 
@@ -50,6 +54,8 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `SYSLOG_SERVER` | unset. Host to send syslog to. |
 | `NOTIFY` | unset. Secondaries to notify. Each may also AXFR/IXFR. |
 | `ALLOW_TRANSFER` | unset. Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+| `DOH_API` | `https://api.isthisyou.org`. JSON DoH base URL for the DS lookup. |
+| `REFRESH_GRACE` | `2592000` (30 days). How long the `exp-` TXT stays after `expiry`. 0 to 366 days. Revoke deletes immediately. |
 
 If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 

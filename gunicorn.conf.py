@@ -6,7 +6,8 @@ Logs go to syslog only. The control socket is on /run, which is a tmpfs
 
 bind = "0.0.0.0:8080"
 workers = 2
-timeout = 30
+# A DNSSEC walk is several lookups. 30 seconds is tight for that.
+timeout = 60
 graceful_timeout = 10
 keepalive = 2
 pidfile = None

@@ -7,6 +7,7 @@ algorithm, and the TXT TTL are fixed in code.
 from __future__ import annotations
 
 import os
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,10 @@ DEFAULT_MIN_LIFETIME = 60
 DEFAULT_LIFETIME = 90 * 86400
 DEFAULT_MAX_LIFETIME = 90 * 86400
 LIFETIME_CEILING = 366 * 86400
+
+# How long the key TXT stays published after the cert's expiry, so a
+# holder can still refresh. Revoke deletes the key immediately.
+DEFAULT_REFRESH_GRACE = 30 * 86400
 
 HTTP_PORT = 8080
 DNS_PORT = 53
@@ -37,6 +42,9 @@ TSIG_ALGORITHM = "hmac-sha256"
 
 # Signed when a request omits api. A label under the issuer domain.
 DEFAULT_API = "api"
+
+# JSON DoH base URL. The lookup is ``{base}?name=&type=&do=1``.
+DEFAULT_DOH_API = "https://api.isthisyou.org"
 
 DATA_DIR = Path("/opt/data")
 RUN_DIR = Path("/run/knot")
@@ -60,6 +68,8 @@ class Settings:
     zone_dir: Path = DATA_DIR / "knot"
     notify: tuple[NotifyTarget, ...] = ()
     allow_transfer: tuple[str, ...] = ()
+    doh_api: str = DEFAULT_DOH_API
+    refresh_grace: int = DEFAULT_REFRESH_GRACE
 
     @property
     def api(self) -> str:
@@ -100,6 +110,9 @@ class Settings:
             raise ConfigError(f"MAX_LIFETIME must be from {minimum} to {LIFETIME_CEILING} seconds")
         if default < minimum or default > maximum:
             raise ConfigError("DEFAULT_LIFETIME must be from MIN_LIFETIME to MAX_LIFETIME")
+        grace = _seconds("REFRESH_GRACE", DEFAULT_REFRESH_GRACE)
+        if grace > LIFETIME_CEILING:
+            raise ConfigError(f"REFRESH_GRACE must be from 0 to {LIFETIME_CEILING} seconds")
         return cls(
             issuer=issuer,
             server_id=server_id,
@@ -108,12 +121,26 @@ class Settings:
             default_lifetime=default,
             notify=parse_notify(os.environ.get("NOTIFY", "")),
             allow_transfer=parse_allow_transfer(os.environ.get("ALLOW_TRANSFER", "")),
+            doh_api=_doh_api(_optional("DOH_API", DEFAULT_DOH_API)),
+            refresh_grace=grace,
         )
 
 
 def _optional(name: str, default: str) -> str:
     raw = os.environ.get(name, "").strip()
     return default if raw == "" else raw
+
+
+def _doh_api(value: str) -> str:
+    """Base URL of the JSON DoH API. No query string. A trailing slash is dropped."""
+
+    text = value.strip().rstrip("/")
+    if text == "":
+        text = DEFAULT_DOH_API
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme not in ("http", "https") or parts.netloc == "" or parts.query or parts.fragment:
+        raise ConfigError("DOH_API must be an http or https base URL")
+    return text
 
 
 def _seconds(name: str, default: int) -> int:

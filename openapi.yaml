@@ -29,6 +29,14 @@ info:
     `ES384` or `ES256` (phone hardware keys). Both live in the
     `ALGORITHMS` table in `src/cert_issuer/record.py`.
 
+    Verifiers MUST check `expiry` and MUST NOT treat a published key
+    as proof the cert is still valid. At `expiry` one DNS update deletes
+    the key at the cert's name and adds the same TXT at `exp-` plus that
+    first label. It stays for `REFRESH_GRACE` seconds (30 days by default)
+    so the holder can refresh, then it is deleted. A lookup of the name
+    in the cert is NXDOMAIN after `expiry`. Revocation deletes whichever
+    of the two names is published, immediately.
+
 servers:
   - url: http://127.0.0.1:8080
     description: Container HTTP port. TLS is ended by a shedder in front.
@@ -43,10 +51,28 @@ paths:
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
         The TXT record is at the Key FQDN.
-        Client data is only the `payload` object, copied unchanged.
+        `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
-        If `payload.until` is present, `expiry` is the earlier of
-        `start` plus `lifetime` and that contract end.
+        `expiry` is the earlier of `start` plus `lifetime` and
+        `payload.until`. At `expiry` the key TXT moves from the cert's
+        name to the `exp-` name. That name is removed at `expiry` plus
+        `REFRESH_GRACE`, unless the cert is revoked, which deletes
+        whichever name is published immediately. Verifiers MUST check
+        `expiry`. A published key is not proof the cert is still valid.
+
+        `payload.domain` must be ASCII punycode. It is decoded with
+        IDNA2008 and, if that rejects the name, with the builtin IDNA
+        codec, which accepts emoji labels. The decoded name is encoded
+        back the same way and must match the submitted name, ignoring
+        case. A name that is not in canonical form is `bad_domain`.
+
+        The issuer then validates a DS with the dns-host chain walk.
+        The JSON DoH API only fetches records (`rd=0`, `do=1`). Its `AD`
+        bit is not used. ICANN starts from the IANA root KSKs. A
+        Handshake TLD is trusted from the DS the API reads with no
+        `servers` parameter. No validated DS is `domain_not_signed`.
+        A bad signature is `dnssec_bogus`. A timeout or upstream failure
+        is HTTP 503 `lookup_unavailable`, which is not a rejection.
 
         Publication is asynchronous. The response comes back when the
         spool file is written. The TXT record appears a moment later.
@@ -63,14 +89,12 @@ paths:
                   alg: ES384
                   lifetime: 3600
                   payload:
-                    "cert:": ["age"]
-                    "permit:": ["*"]
-                    until: 1790000000
-              challenge:
-                summary: A challenge, default lifetime
-                value:
-                  payload:
-                    "req:": "reply-to-the-site"
+                    domain: shop.example
+                    until: 1893456000
+                    cert: ["age_18-20"]
+                    permit: ["*"]
+                    color: "#336699"
+                    label: Age
       responses:
         "201":
           description: Signed cert. The key is queued for DNS.
@@ -94,7 +118,32 @@ paths:
                   summary: lifetime is outside the configured range
                   value:
                     error: lifetime_out_of_range
-                    message: lifetime must be from 1 to 7776000 seconds
+                    message: lifetime must be from MIN_LIFETIME to MAX_LIFETIME seconds
+                missingDomain:
+                  summary: payload.domain is absent
+                  value:
+                    error: missing_domain
+                    message: payload.domain is required
+                missingUntil:
+                  summary: payload.until is absent
+                  value:
+                    error: missing_until
+                    message: payload.until is required
+                badDomain:
+                  summary: the name is not in canonical form
+                  value:
+                    error: bad_domain
+                    message: payload.domain is not in canonical form
+                notSigned:
+                  summary: no validated DS
+                  value:
+                    error: domain_not_signed
+                    message: payload.domain has no DNSSEC-signed DS record
+                bogus:
+                  summary: a DNSSEC signature did not validate
+                  value:
+                    error: dnssec_bogus
+                    message: DS signature did not validate
                 contract:
                   summary: contract end is not after start
                   value:
@@ -102,6 +151,216 @@ paths:
                     message: payload.until must be after start
         "413":
           description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            The DNSSEC lookup did not complete. This is not a rejection
+            of the domain.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                lookup:
+                  summary: the JSON DoH API did not answer
+                  value:
+                    error: lookup_unavailable
+                    message: the DNSSEC lookup did not complete
+
+  /v1/certs/refresh:
+    post:
+      operationId: refreshCert
+      summary: Refresh a cert the issuer already signed
+      description: |
+        The app POSTs straight to the `api` endpoint named in the cert
+        being refreshed, at path `/v1/certs/refresh`. Clients must not
+        follow an HTTP redirect. A redirect is a failed refresh. This
+        operation never responds with a redirect.
+
+        The body carries the old signed cert and a signature from one
+        of the user's single-use keys published under `payload.domain`.
+        The issuer keeps no cert store. It checks that the old cert is
+        one it signed and that the key's TXT still validates under the
+        DNSSEC walk, that the request signature validates under
+        `payload.domain`, and that now is before `payload.until`.
+
+        Before `expiry` the issuer reads the key at the cert's name.
+        At and after `expiry` it reads `exp-` plus that first label,
+        which is published until `expiry` plus `REFRESH_GRACE`. An
+        expired cert is accepted while that TXT is still there and now
+        is before `payload.until`. After `payload.until` the error is
+        `contract_expired`. After the name for this moment is gone,
+        including when the grace period ends and when the cert was
+        revoked, the error is `cert_key_invalid`. A revoked cert cannot
+        be refreshed. A lookup of the cert's own key name is NXDOMAIN
+        after `expiry`.
+
+        The new cert has a new single-use `pubkey`, the same payload,
+        and the issuer's current `api`. `expiry` is the new `start`
+        plus `lifetime`, and not after `payload.until`. Verifiers MUST
+        check `expiry` and MUST NOT treat a published key as proof the
+        cert is still valid.
+
+        There is no `reqid`. The cert `pubkey` names the cert.
+
+        If the issuer changes the `api` it writes into certs, it must
+        keep each previous `api` endpoint serving this operation for
+        `MAX_LIFETIME` plus `REFRESH_GRACE` seconds. Certs already
+        issued still name the old endpoint until the grace period ends
+        or they are refreshed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+            examples:
+              refresh:
+                summary: Refresh with a user single-use key
+                value:
+                  cert:
+                    pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
+                    issuer: example.com
+                    api: api
+                    start: 1700000000
+                    expiry: 1700086400
+                    payload:
+                      domain: shop.example
+                      until: 1893456000
+                      cert: ["age_18-20"]
+                      permit: ["*"]
+                    sig: AAAA
+                  pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
+                  sig: AAAA
+      responses:
+        "201":
+          description: |
+            New signed cert. `api` is the issuer's current `api`.
+            The new key is queued for DNS. This response is not a redirect.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cert"
+        "400":
+          description: The refresh was refused. After `payload.until` the error is `contract_expired`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                contract:
+                  summary: the contract end has passed
+                  value:
+                    error: contract_expired
+                    message: payload.until must be after start
+                notOurs:
+                  summary: the cert was not signed by this server
+                  value:
+                    error: not_our_cert
+                    message: the cert was not issued by this server
+                key:
+                  summary: the published key did not validate
+                  value:
+                    error: cert_key_invalid
+                    message: the cert's published key did not validate
+                userKey:
+                  summary: the user key is not a secure TXT under the domain
+                  value:
+                    error: user_key_not_signed
+                    message: the user key did not validate under payload.domain
+                signature:
+                  summary: the request signature did not verify
+                  value:
+                    error: bad_signature
+                    message: the request signature did not verify
+        "413":
+          description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            The DNSSEC lookup did not complete. This is not a rejection
+            of the cert.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/certs/revoke:
+    post:
+      operationId: revokeCert
+      summary: Delete a cert's published key
+      description: |
+        Sent directly to the `api` host in the cert, path `/v1/certs/revoke`.
+        Clients must not follow a redirect. This operation never responds
+        with one.
+
+        Authentication matches refresh: the old cert must be one this
+        issuer signed, and `sig` must validate under a single-use key
+        published at `payload.domain`. There is no `lifetime` and no
+        `reqid`. No new cert is issued.
+
+        Revocation deletes the key TXT immediately: the cert's name
+        before `expiry`, or the `exp-` name during the grace period.
+        One update deletes both, so a revoke during the rename still
+        clears the key. The scheduled delete of the `exp-` name at
+        `expiry` plus `REFRESH_GRACE` does not apply. A revoked cert
+        cannot be refreshed.
+
+        Verifiers MUST check `expiry` and MUST NOT treat a published key
+        as proof the cert is still valid. After an immediate delete,
+        verifiers can keep the old TXT until its TTL expires: 60 seconds
+        when `expiry` minus `start` is under 86400 seconds, otherwise
+        300 seconds. A cert of a day or longer therefore takes at most
+        5 minutes to be seen as revoked. A short-lived cert takes at
+        most 60 seconds. A negative answer is then cached for the SOA
+        TTL, also 300 seconds.
+
+        If the key is already gone, the error is `cert_key_invalid`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeRequest"
+      responses:
+        "200":
+          description: |
+            The delete is queued. This response is not a redirect.
+            `pubkey` is the cert's key name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pubkey]
+                properties:
+                  pubkey:
+                    type: string
+        "400":
+          description: The revoke was refused. An already-deleted key is `cert_key_invalid`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                key:
+                  summary: the published key did not validate
+                  value:
+                    error: cert_key_invalid
+                    message: the cert's published key did not validate
+        "413":
+          description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: The DNSSEC lookup did not complete.
           content:
             application/json:
               schema:
@@ -130,10 +389,11 @@ components:
     CertRequest:
       type: object
       additionalProperties: false
+      required: [payload]
       description: |
-        `payload` is copied into the cert unchanged.
-        `payload.until` is a contract end when the client sends one.
-        The issuer does not change that value. It can cap `expiry`.
+        `payload` is required and is copied into the cert unchanged.
+        `payload.domain` and `payload.until` are mandatory.
+        The issuer does not change `until`. It caps `expiry`.
       properties:
         alg:
           type: string
@@ -146,35 +406,34 @@ components:
           examples: ["ES384", "ES256"]
         lifetime:
           type: integer
-          minimum: 1
           description: |
             Optional lifetime in whole seconds.
-            `expiry` becomes `start` plus this value.
+            `expiry` becomes `start` plus this value, and not after
+            `payload.until`.
             If omitted, the default is 7776000 (90 days).
-            Outside the configured minimum and maximum is
-            error `lifetime_out_of_range`.
+            Outside the configured `MIN_LIFETIME` and `MAX_LIFETIME`
+            is error `lifetime_out_of_range`.
             Not copied into the cert.
-            When `payload.until` is set, this value must also be
-            at least 604800 seconds (one week). Shorter is
-            `lifetime_too_short_for_contract`. The contract end
-            may still make the final `expiry` shorter than a week.
           examples: [3600]
         api:
           type: string
           description: |
-            Optional refresh endpoint. Copied into the cert unchanged.
+            Optional refresh endpoint. Copied into the cert unchanged on issue.
+            A refresh writes the issuer's current `api` instead.
             No dot means a label under `issuer` (`api` means the host `api` plus `.` plus the issuer).
             A dot means a full host. No path.
             If omitted, the cert `api` is `api`.
             A missing scheme means `https://` when a URL is built.
             A value that ends with a dot is `trailing_dot`.
+            Clients POST the refresh straight to this host at `/v1/certs/refresh`
+            and must not follow a redirect.
           examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
 
     Cert:
       type: object
-      required: [pubkey, issuer, api, start, expiry, sig]
+      required: [pubkey, issuer, api, start, expiry, payload, sig]
       description: |
         Every field except `sig` is inside the signed object.
         Verify by removing `sig`, canonicalising the rest with JCS,
@@ -194,9 +453,15 @@ components:
           type: string
           description: |
             Endpoint the app goes to when it needs the cert refreshed.
+            POST `/v1/certs/refresh` on that host, directly.
+            Clients must not follow an HTTP redirect. A redirect is a failed refresh.
+            This service does not answer a refresh with a redirect.
             No dot means a label under `issuer`. A dot means a full host.
             No path. If the scheme is missing, `https://` is implied when a URL is built.
-            The signed value is the client's string, or `api` when the client omitted it.
+            On issue, the signed value is the client's string, or `api` when the client omitted it.
+            On refresh, the signed value is the issuer's current `api`.
+            If that value changes, the previous endpoint must keep serving refreshes
+            for `MAX_LIFETIME` plus `REFRESH_GRACE` seconds.
           examples: ["api", "https://api.example.com"]
         start:
           type: integer
@@ -204,7 +469,11 @@ components:
         expiry:
           type: integer
           description: |
-            Unix time, seconds, when the DNS key is removed.
+            Unix time, seconds, when the cert stops being valid.
+            Verifiers MUST check this and MUST NOT treat a published
+            key as proof of validity. At this time the key moves to
+            the `exp-` name. That name stays until this time plus
+            `REFRESH_GRACE`, unless the cert is revoked.
             `start` plus the accepted lifetime, or `payload.until`
             when that contract end is sooner.
         payload:
@@ -220,19 +489,109 @@ components:
     Payload:
       type: object
       additionalProperties: true
+      required: [domain, until, cert]
       description: |
         Client data, copied unchanged.
-        `cert:` lists authorised types. It must be a list of strings.
-        `permit:` lists domains it may be submitted to. It must be a list of strings.
-        The signed payload keeps the list as sent.
-        The `permit:` list controls whether a challenge may name a different API endpoint.
-        Absent `permit:` means issuer-only.
+        `domain` is the domain the cert is issued to. ASCII punycode,
+        not raw UTF-8. It must decode (IDNA2008, then the builtin
+        codec for emoji) and round-trip to the same name, ignoring case.
+        `cert` lists what the cert authorises. It must be a non-empty
+        list of strings. An age cert uses `age_<min>-<max>` or `age_<min>+`,
+        for example `age_18-20` or `age_21+`.
+        `permit` lists domains it may be submitted to. It must be a list
+        of strings when present. The signed payload keeps the list as sent.
+        Absent `permit` means issuer-only.
         `["*"]` means anywhere, used for age and ID.
-        `req:` is challenge material.
-        `until` is a contract end, Unix seconds, when the client sends one.
-        The issuer does not change it. If it is not after `start`,
-        the request is rejected with `contract_expired`. If it is
-        sooner than `start` plus `lifetime`, it caps `expiry`.
+        Entries match the endpoint host exactly.
+        `color` and `label` are display only and are copied as sent.
+        `req` is not a cert field. A payload that carries it is rejected.
+        `until` is the contract end, Unix seconds. It must be after `start`.
+        The issuer does not change it. If it is sooner than `start` plus
+        `lifetime`, it caps `expiry`.
+      properties:
+        domain:
+          type: string
+          description: |
+            ASCII punycode domain the cert is issued to.
+            A trailing dot is rejected and is not given a special meaning.
+            Not in canonical form is `bad_domain`.
+          examples: ["shop.example", "xn--bcher-kva.example", "xn--qei"]
+        until:
+          type: integer
+          description: Contract end, Unix seconds. Must be after `start`.
+          examples: [1893456000]
+        cert:
+          type: array
+          items:
+            type: string
+          minItems: 1
+          description: |
+            Types the cert authorises. A JSON list of strings, never a bare string.
+            Age bands are `age_13-15`, `age_16-17`, `age_18-20`, and `age_21+`.
+          examples: [["age_18-20"]]
+        permit:
+          type: array
+          items:
+            type: string
+          description: |
+            Domains the cert may be submitted to. Absent means issuer-only.
+            `*` means any host. Exact host match.
+          examples: [["*"], ["ebay.com"]]
+        color:
+          type: string
+          description: Display only. The spelling is `color`. Copied unchanged.
+          examples: ["#336699"]
+        label:
+          type: string
+          description: Display only. Copied unchanged.
+          examples: ["Age"]
+
+    RefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [cert, pubkey, sig]
+      description: |
+        Sent directly to the `api` host in `cert`, path `/v1/certs/refresh`.
+        Do not follow a redirect. The signature covers every field except `sig`,
+        canonicalised with JCS. The algorithm comes from the user key's TXT.
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        pubkey:
+          type: string
+          description: |
+            Relative single-use key name under `cert.payload.domain`.
+            The first label is a 4×8 id.
+          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z"]
+        sig:
+          type: string
+          description: |
+            Standard base64 of raw `r || s` under the user key.
+            `ES256` is 32 plus 32 bytes. `ES384` is 48 plus 48 bytes.
+        lifetime:
+          type: integer
+          description: |
+            Optional. Whole seconds, from `MIN_LIFETIME` to `MAX_LIFETIME`.
+            Omitted means the configured default. Not copied into the new cert.
+            `expiry` is still capped at `payload.until`.
+          examples: [3600]
+
+    RevokeRequest:
+      type: object
+      additionalProperties: false
+      required: [cert, pubkey, sig]
+      description: |
+        Sent directly to the `api` host in `cert`, path `/v1/certs/revoke`.
+        Do not follow a redirect. The signature covers every field except `sig`.
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        pubkey:
+          type: string
+          description: Relative single-use key name under `cert.payload.domain`.
+        sig:
+          type: string
+          description: Standard base64 of raw `r || s` under the user key.
 
     Error:
       type: object
@@ -242,12 +601,22 @@ components:
           type: string
           description: |
             `unsupported_alg` when `alg` is set and is not `ES256` or `ES384`.
-            `lifetime_out_of_range` when `lifetime` is outside the configured range.
-            `lifetime_too_short_for_contract` when `payload.until` is set and `lifetime` is under one week.
-            `contract_expired` when `payload.until` is not after `start`.
+            `lifetime_out_of_range` when `lifetime` is outside `MIN_LIFETIME`..`MAX_LIFETIME`.
+            `missing_domain` when `payload.domain` is absent.
+            `missing_until` when `payload.until` is absent.
+            `missing_cert` when `payload.cert` is absent or empty.
+            `bad_domain` when `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form.
+            `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
+            `dnssec_bogus` when a DNSSEC signature on the chain did not validate.
+            `contract_expired` when `payload.until` is not after `start`, including a refresh after `until`.
             `trailing_dot` when `api` ends with a dot.
-            `not_a_list` when `cert:` or `permit:` is present and is not a list of strings.
-            `bad_request` for other refusals.
+            `not_a_list` when `cert` or `permit` is present and is not a list of strings.
+            `not_our_cert` when a refresh cert was not signed by this server.
+            `cert_key_invalid` when the cert's published key did not validate.
+            `user_key_not_signed` when the user key has no secure TXT under `payload.domain`.
+            `bad_signature` when the refresh signature did not verify.
+            `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
+            `bad_request` for other refusals, including `payload.req`.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["unsupported_alg"]
         message:
