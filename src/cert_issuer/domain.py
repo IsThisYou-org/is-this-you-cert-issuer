@@ -56,7 +56,9 @@ def _decode(name: str) -> str:
     try:
         return name.encode("utf-8").decode("idna")
     except UnicodeError as exc:
-        if _failed_round_trip(exc):
+        # Some Python versions report a failed round-trip as a decode error
+        # and do not put the words "round-trip" in the first argument.
+        if _failed_round_trip(exc) or _loose_form_differs(name):
             raise DomainError("payload.domain is not in canonical form") from exc
         raise DomainError("payload.domain does not decode to UTF-8") from exc
 
@@ -77,7 +79,24 @@ def _encode(text: str) -> str:
 def _failed_round_trip(exc: UnicodeError) -> bool:
     """True when the builtin codec refused the name because it does not round-trip."""
 
-    if not exc.args:
+    return "round-trip" in " ".join(str(arg) for arg in exc.args)
+
+
+def _loose_form_differs(name: str) -> bool:
+    """Decode ACE labels with the punycode codec and see if they re-encode the same.
+
+    The punycode codec does not enforce a round-trip, so a name the strict
+    codec rejects can still be compared with the canonical spelling.
+    """
+
+    try:
+        labels = []
+        for label in name.split("."):
+            if label.lower().startswith("xn--"):
+                labels.append(label[4:].encode("ascii").decode("punycode"))
+            else:
+                labels.append(label)
+        canonical = _encode(".".join(labels))
+    except (UnicodeError, idna.IDNAError, DomainError):
         return False
-    reason = exc.args[0]
-    return isinstance(reason, str) and "round-trip" in reason
+    return canonical.lower() != name.lower()
