@@ -45,12 +45,13 @@ paths:
   /v1/certs:
     post:
       operationId: issueCert
-      summary: Sign a cert and publish its key
+      summary: Sign a cert and hold its key until ack
       description: |
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
-        The TXT record is at the Key FQDN.
+        The response is the signed cert plus the PKCS8 private key.
+        The TXT is not published until `POST /v1/certs/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         `expiry` is the earlier of `start` plus `lifetime` and
@@ -74,8 +75,8 @@ paths:
         A bad signature is `dnssec_bogus`. A timeout or upstream failure
         is HTTP 503 `lookup_unavailable`, which is not a rejection.
 
-        Publication is asynchronous. The response comes back when the
-        spool file is written. The TXT record appears a moment later.
+        The response does not publish the key. `POST /v1/certs/ack`
+        writes the spool file. The TXT record appears a moment later.
       requestBody:
         required: true
         content:
@@ -97,11 +98,13 @@ paths:
                     label: Age
       responses:
         "201":
-          description: Signed cert. The key is queued for DNS.
+          description: |
+            Signed cert and the PKCS8 private key. The key TXT is not
+            published until `/v1/certs/ack`. `key` is not part of the cert.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Cert"
+                $ref: "#/components/schemas/Issued"
         "400":
           description: The request was refused.
           content:
@@ -238,12 +241,14 @@ paths:
       responses:
         "201":
           description: |
-            New signed cert. `api` is the issuer's current `api`.
-            The new key is queued for DNS. This response is not a redirect.
+            New signed cert and its PKCS8 private key. `api` is the
+            issuer's current `api`. The old key is unchanged. The new
+            key is published only after `/v1/certs/ack`. This response
+            is not a redirect.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Cert"
+                $ref: "#/components/schemas/Issued"
         "400":
           description: The refresh was refused. After `payload.until` the error is `contract_expired`.
           content:
@@ -286,6 +291,61 @@ paths:
           description: |
             The DNSSEC lookup did not complete. This is not a rejection
             of the cert.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/certs/ack:
+    post:
+      operationId: ackCert
+      summary: Publish a cert key after the app proves it holds it
+      description: |
+        Posted to this service with the signed cert and a signature from
+        that cert's own ES384 private key, the `key` returned at issue
+        or refresh. Clients must not follow a redirect. This operation
+        never responds with one.
+
+        The issuer publishes a TXT only for a `<4x8>` id on its pending
+        list. The TXT is the one it stored at issue, not data from this
+        request. It checks `cert.sig` against that stored public key.
+        The request `sig` is raw `r || s` over the JCS of the body with
+        `sig` removed.
+
+        Success queues the TXT and drops the pending job. A repeat ack
+        for a key that is already published is the same success and does
+        not publish again. More than one hour after issue the error is
+        `ack_late` and the pending entry is removed. An id this server
+        did not issue is `ack_unknown`. The pending files are kept on
+        disk, so a restart can still publish a cert inside the hour.
+
+        The old key of a refresh is left as it is. Revoking a pending
+        cert drops the entry and does not publish it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AckRequest"
+      responses:
+        "200":
+          description: |
+            The key is queued, or it was already published.
+            This response is not a redirect.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pubkey]
+                properties:
+                  pubkey:
+                    type: string
+        "400":
+          description: |
+            The ack was refused. `ack_late` is past the hour.
+            `ack_unknown` is an id that is not pending.
+            `bad_signature` is the request signature.
+            `not_our_cert` is a cert signature that does not match the stored key.
           content:
             application/json:
               schema:
@@ -430,6 +490,35 @@ components:
           examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
+
+    Issued:
+      type: object
+      required: [cert, key]
+      additionalProperties: false
+      description: |
+        Issue and refresh response. `cert` is the signed cert.
+        `key` is not signed and is not stored by the issuer.
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        key:
+          type: string
+          description: |
+            Standard base64 of the PKCS8 DER private key for `cert.pubkey`.
+            The app uses it to sign `POST /v1/certs/ack`, then discards it.
+
+    AckRequest:
+      type: object
+      required: [cert, sig]
+      additionalProperties: false
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        sig:
+          type: string
+          description: |
+            Standard base64 of raw `r || s` (48 + 48 bytes) over the JCS
+            of this request with `sig` removed. Signed by `key`.
 
     Cert:
       type: object

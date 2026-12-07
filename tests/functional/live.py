@@ -23,8 +23,8 @@ import dns.rdatatype
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-from cryptography.hazmat.primitives.serialization import load_der_public_key
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
+from cryptography.hazmat.primitives.serialization import load_der_private_key, load_der_public_key
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -206,9 +206,28 @@ def _post(port: int, alg: str, api: str | None, domain: str) -> dict:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
         raise SystemExit(f"POST failed: {status} {body!r}\n{_logs()}")
-    if not isinstance(body, dict):
-        raise SystemExit(f"POST body was not an object: {body!r}")
-    return body
+    if not isinstance(body, dict) or not isinstance(body.get("cert"), dict) or not body.get("key"):
+        raise SystemExit(f"POST body was not a cert and key: {body!r}")
+    cert = body["cert"]
+    full = full_key_name(cert["pubkey"], cert["issuer"])
+    if _txt(port, full) is not None:
+        raise SystemExit(f"key {full} was published before ack")
+    _ack(port, cert, body["key"])
+    return cert
+
+
+def _ack(port: int, cert: dict, key_b64: str) -> None:
+    private = load_der_private_key(base64.b64decode(key_b64), password=None)
+    body = {"cert": cert}
+    der = private.sign(canonicalize(body), ec.ECDSA(hashes.SHA384()))
+    part_r, part_s = decode_dss_signature(der)
+    raw = part_r.to_bytes(48, "big") + part_s.to_bytes(48, "big")
+    body["sig"] = base64.b64encode(raw).decode("ascii")
+    status, acked = post_json(f"http://127.0.0.1:{port}/v1/certs/ack", body, timeout=20)
+    if 300 <= status < 400:
+        raise SystemExit(f"ack answered with a redirect: {status} {acked!r}")
+    if status != 200 or not isinstance(acked, dict) or acked.get("pubkey") != cert["pubkey"]:
+        raise SystemExit(f"ack failed: {status} {acked!r}\n{_logs()}")
 
 
 def _check_cert_shape(cert: dict, api: str | None, domain: str) -> None:

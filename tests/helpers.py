@@ -37,6 +37,7 @@ def settings(tmp_path, **overrides) -> Settings:
         "default_lifetime": 60,
         "spool_dir": tmp_path / "spool",
         "live_dir": tmp_path / "live",
+        "pending_dir": tmp_path / "pending",
         "tsig_path": tmp_path / "tsig.key",
         "knot_conf": tmp_path / "knot.conf",
         "zone_dir": tmp_path / "knot",

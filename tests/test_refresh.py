@@ -368,8 +368,10 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert response.status_code == 201
     assert response.headers.get("Location") is None
     body = response.get_json()
-    assert body["api"] == "api"
-    assert body["payload"]["domain"] == domain
+    assert body["cert"]["api"] == "api"
+    assert body["cert"]["payload"]["domain"] == domain
+    assert body["key"]
+    assert pending(cfg.spool_dir) == []
 
     slash = client.post("/v1/certs/refresh/", json={})
     assert slash.status_code not in (301, 302, 303, 307, 308)

@@ -63,6 +63,7 @@ class Settings:
     default_lifetime: int
     spool_dir: Path = DATA_DIR / "spool"
     live_dir: Path = DATA_DIR / "live"
+    pending_dir: Path = DATA_DIR / "pending"
     tsig_path: Path = RUN_DIR / "tsig.key"
     knot_conf: Path = RUN_DIR / "knot.conf"
     zone_dir: Path = DATA_DIR / "knot"

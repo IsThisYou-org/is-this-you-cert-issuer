@@ -36,7 +36,9 @@ def test_issue_over_http(tmp_path):
         },
     )
     assert response.status_code == 201
-    cert = response.get_json()
+    issued = response.get_json()
+    cert = issued["cert"]
+    assert issued["key"]
     assert cert["expiry"] - cert["start"] == 120
     assert "lifetime" not in cert
     assert cert["payload"]["domain"] == "signed.example"
@@ -47,7 +49,8 @@ def test_issue_over_http(tmp_path):
     assert cert["payload"]["color"] == "#336699"
     assert cert["payload"]["label"] == "Age"
     assert len(base64.b64decode(cert["sig"])) == ISSUER_ALG.size * 2
-    assert len(pending(app.config["settings"].spool_dir)) == 1
+    assert pending(app.config["settings"].spool_dir) == []
+    assert (app.config["settings"].pending_dir / cert["pubkey"].split(".", 1)[0]).is_file()
 
 
 def test_unsupported_alg_is_json(tmp_path):
@@ -78,7 +81,7 @@ def test_lifetime_out_of_range(tmp_path):
     assert pending(app.config["settings"].spool_dir) == []
 
     omitted = client.post("/v1/certs", json={"payload": _claim()})
-    cert = omitted.get_json()
+    cert = omitted.get_json()["cert"]
     assert omitted.status_code == 201
     assert cert["expiry"] - cert["start"] == 10
     assert "lifetime" not in cert
@@ -93,7 +96,7 @@ def test_lifetime_out_of_range(tmp_path):
         },
     )
     assert capped.status_code == 201
-    issued = capped.get_json()
+    issued = capped.get_json()["cert"]
     assert issued["expiry"] - issued["start"] == 10
     assert issued["payload"]["until"] == _UNTIL
 
