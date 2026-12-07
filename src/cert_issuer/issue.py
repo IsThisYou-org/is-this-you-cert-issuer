@@ -93,9 +93,9 @@ def issue_cert(
         raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
     _check_alg(body)
     start = _clock(now)
-    lifetime = _lifetime(body, settings)
     api = _cert_api(body, settings)
     payload, until = _payload(body, start, _lookup(settings, lookup))
+    lifetime = _lifetime(body, settings, _default_lifetime(settings, payload))
     alg, public_key = _client_public_key(body)
     return _prepare_new(
         payload=payload,
@@ -122,8 +122,8 @@ def refresh_cert(
     follow a redirect. This route never answers with one.
 
     An expired cert is accepted while the ``exp-`` key TXT is still
-    published (until ``expiry`` plus ``REFRESH_GRACE``) and while now is
-    before ``payload.until``. Before ``expiry`` the key is read at the
+    published (until ``expiry`` plus ``refresh_grace``) and, when
+    ``payload.until`` is set, while now is before it. Before ``expiry`` the key is read at the
     Key FQDN. At and after ``expiry`` it is read at the ``exp-`` name.
     After ``until`` the error is ``contract_expired``. Once the key is
     gone, including after revoke, the error is ``cert_key_invalid``.
@@ -131,9 +131,9 @@ def refresh_cert(
 
     start = _clock(now)
     old, resolve = _presented_cert(body, settings, lookup, _REFRESH_FIELDS, start)
-    until = _until(old["payload"], start)
+    until = _read_until(old["payload"], start, required=_is_cert(old["payload"]))
     _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
-    lifetime = _lifetime(body, settings)
+    lifetime = _lifetime(body, settings, _default_lifetime(settings, old["payload"]))
     alg, public_key = _client_public_key(body)
     return _prepare_new(
         payload=dict(old["payload"]),
@@ -443,7 +443,7 @@ def _prepare_new(
     payload: dict,
     api: str,
     lifetime: int,
-    until: int,
+    until: int | None,
     settings: Settings,
     start: int,
     alg: Algorithm,
@@ -532,9 +532,22 @@ def _check_alg(body: dict) -> None:
         raise IssueError(400, "unsupported_alg", f"alg must be one of {names}")
 
 
-def _lifetime(body: dict, settings: Settings) -> int:
+def _is_cert(payload: dict) -> bool:
+    """A cert lists what it authorises. An absent or empty list is not one."""
+
+    value = payload.get("cert")
+    return isinstance(value, list) and len(value) > 0
+
+
+def _default_lifetime(settings: Settings, payload: dict) -> int:
+    if _is_cert(payload):
+        return settings.cert_default_lifetime
+    return settings.non_cert_default_lifetime
+
+
+def _lifetime(body: dict, settings: Settings, default: int) -> int:
     if "lifetime" not in body:
-        return settings.default_lifetime
+        return default
     value = body["lifetime"]
     if isinstance(value, bool) or not isinstance(value, int):
         raise IssueError(400, "lifetime_out_of_range", "lifetime must be a whole number of seconds")
@@ -547,17 +560,21 @@ def _lifetime(body: dict, settings: Settings) -> int:
     return value
 
 
-def _expiry(start: int, lifetime: int, until: int) -> int:
-    """Cert end is start plus lifetime, and not after ``payload.until``."""
+def _expiry(start: int, lifetime: int, until: int | None) -> int:
+    """End is start plus lifetime, and not after ``payload.until`` when that is set."""
 
     expiry = start + lifetime
-    if until < expiry:
+    if until is not None and until < expiry:
         return until
     return expiry
 
 
-def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int]:
-    """Copy the client payload. ``domain``, ``until``, and ``cert`` are mandatory."""
+def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
+    """Copy the client payload. ``domain`` is mandatory.
+
+    ``until`` is required when ``cert`` is a non-empty list. Otherwise it
+    is optional. An empty ``cert`` list is kept.
+    """
 
     if "payload" not in body:
         raise IssueError(400, "bad_request", "payload is required")
@@ -568,22 +585,22 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int]:
         raise IssueError(400, "bad_request", "payload.req belongs on a challenge, not a cert")
     copied = dict(supplied)
     _check_lists(copied)
-    if "cert" not in copied or copied["cert"] == []:
-        raise IssueError(400, "missing_cert", "payload.cert is required and lists what the cert authorises")
     if "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
     try:
         check_domain(copied["domain"])
     except DomainError as exc:
         raise IssueError(400, "bad_domain", str(exc)) from exc
-    until = _until(copied, start)
+    until = _read_until(copied, start, required=_is_cert(copied))
     _require_ds(copied["domain"], lookup)
     return copied, until
 
 
-def _until(payload: dict, start: int) -> int:
+def _read_until(payload: dict, start: int, required: bool) -> int | None:
     if "until" not in payload:
-        raise IssueError(400, "missing_until", "payload.until is required")
+        if required:
+            raise IssueError(400, "missing_until", "payload.until is required")
+        return None
     until = payload["until"]
     if isinstance(until, bool) or not isinstance(until, int):
         raise IssueError(400, "bad_request", "payload.until must be a whole number of Unix seconds")
@@ -645,7 +662,9 @@ def _old_cert(cert: object, settings: Settings, lookup, now: int) -> dict:
         _verify_issuer_key(signed, signature, full, lookup)
     except (TypeError, ValueError) as exc:
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server") from exc
-    if "domain" not in cert["payload"] or "until" not in cert["payload"]:
+    if "domain" not in cert["payload"]:
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    if _is_cert(cert["payload"]) and "until" not in cert["payload"]:
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     return cert
 

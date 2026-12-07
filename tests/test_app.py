@@ -69,7 +69,11 @@ def test_wrong_case_alg(tmp_path):
 
 
 def test_lifetime_out_of_range(tmp_path):
-    client, app = _client(tmp_path, min_lifetime=5, max_lifetime=50, default_lifetime=10)
+    client, app = _client(tmp_path,
+                          min_lifetime=5,
+                          max_lifetime=50,
+                          cert_default_lifetime=10,
+                          non_cert_default_lifetime=10)
     too_long = client.post("/v1/certs", json={"lifetime": 51, "payload": _claim()})
     assert too_long.status_code == 400
     assert too_long.get_json()["error"] == "lifetime_out_of_range"

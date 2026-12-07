@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -36,6 +37,7 @@ from cert_issuer.names import generate, verify  # noqa: E402
 
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
+DATA: Path | None = None
 NET = "ity-ci-axfr"
 ISSUER_IP = "172.29.40.10"
 NOTIFY_IP = "172.29.40.20"
@@ -105,19 +107,9 @@ def _run() -> None:
         "-p",
         "127.0.0.1::53/udp",
         "-e",
-        f"ISSUER={ISSUER}",
-        "-e",
-        f"SERVER_ID={SERVER_ID}",
-        "-e",
-        "MIN_LIFETIME=1",
-        "-e",
-        f"REFRESH_GRACE={GRACE}",
-        "-e",
         "SYSLOG_STDOUT=Y",
-        "-e",
-        f"NOTIFY={NOTIFY_IP}:5353",
-        "-e",
-        f"ALLOW_TRANSFER={ISSUER_IP}",
+        "-v",
+        f"{_data_dir()}:/opt/data",
         "--network",
         NET,
         "--ip",
@@ -385,9 +377,33 @@ def _logs() -> str:
         return f"(no logs: {exc})"
 
 
+def _data_dir() -> Path:
+    global DATA
+    DATA = Path(tempfile.mkdtemp(prefix="ity-ci-"))
+    etc = DATA / "etc"
+    etc.mkdir()
+    (etc / "config.yaml").write_text(
+        "\n".join([
+            f"issuer: {ISSUER}",
+            f"server_id: {SERVER_ID}",
+            "min_lifetime: 1",
+            f"refresh_grace: {GRACE}",
+            "notify:",
+            f"  - {NOTIFY_IP}:5353",
+            "allow_transfer:",
+            f"  - {ISSUER_IP}",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return DATA
+
+
 def _remove() -> None:
     subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if DATA is not None:
+        shutil.rmtree(DATA, ignore_errors=True)
 
 
 def _expect_bad_domain(port: int) -> None:

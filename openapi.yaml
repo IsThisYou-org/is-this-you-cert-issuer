@@ -32,7 +32,7 @@ info:
     Verifiers MUST check `expiry` and MUST NOT treat a published key
     as proof the cert is still valid. At `expiry` one DNS update deletes
     the key at the cert's name and adds the same TXT at `exp-` plus that
-    first label. It stays for `REFRESH_GRACE` seconds (30 days by default)
+    first label. It stays for `refresh_grace` seconds (30 days by default)
     so the holder can refresh, then it is deleted. A lookup of the name
     in the cert is NXDOMAIN after `expiry`. Revocation deletes whichever
     of the two names is published, immediately.
@@ -55,10 +55,10 @@ paths:
         The TXT is not published until `POST /v1/certs/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
-        `expiry` is the earlier of `start` plus `lifetime` and
-        `payload.until`. At `expiry` the key TXT moves from the cert's
+        `expiry` is `start` plus `lifetime`, and not after
+        `payload.until` when that is set. At `expiry` the key TXT moves from the cert's
         name to the `exp-` name. That name is removed at `expiry` plus
-        `REFRESH_GRACE`, unless the cert is revoked, which deletes
+        `refresh_grace`, unless the cert is revoked, which deletes
         whichever name is published immediately. Verifiers MUST check
         `expiry`. A published key is not proof the cert is still valid.
 
@@ -122,7 +122,7 @@ paths:
                   summary: lifetime is outside the configured range
                   value:
                     error: lifetime_out_of_range
-                    message: lifetime must be from MIN_LIFETIME to MAX_LIFETIME seconds
+                    message: lifetime must be from min_lifetime to max_lifetime seconds
                 missingDomain:
                   summary: payload.domain is absent
                   value:
@@ -189,13 +189,13 @@ paths:
         The issuer keeps no cert store. It checks that the old cert is
         one it signed and that the key's TXT still validates under the
         DNSSEC walk, that the request signature validates under
-        `payload.domain`, and that now is before `payload.until`.
+        `payload.domain`, and, when `payload.until` is set, that now is before it.
 
         Before `expiry` the issuer reads the key at the cert's name.
         At and after `expiry` it reads `exp-` plus that first label,
-        which is published until `expiry` plus `REFRESH_GRACE`. An
-        expired cert is accepted while that TXT is still there and now
-        is before `payload.until`. After `payload.until` the error is
+        which is published until `expiry` plus `refresh_grace`. An
+        expired cert is accepted while that TXT is still there and, when
+        `payload.until` is set, now is before it. After `payload.until` the error is
         `contract_expired`. After the name for this moment is gone,
         including when the grace period ends and when the cert was
         revoked, the error is `cert_key_invalid`. A revoked cert cannot
@@ -204,7 +204,7 @@ paths:
 
         The new cert has a new single-use `pubkey`, the same payload,
         and the issuer's current `api`. `expiry` is the new `start`
-        plus `lifetime`, and not after `payload.until`. Verifiers MUST
+        plus `lifetime`, and not after `payload.until` when that is set. Verifiers MUST
         check `expiry` and MUST NOT treat a published key as proof the
         cert is still valid.
 
@@ -212,7 +212,7 @@ paths:
 
         If the issuer changes the `api` it writes into certs, it must
         keep each previous `api` endpoint serving this operation for
-        `MAX_LIFETIME` plus `REFRESH_GRACE` seconds. Certs already
+        `max_lifetime` plus `refresh_grace` seconds. Certs already
         issued still name the old endpoint until the grace period ends
         or they are refreshed.
       requestBody:
@@ -369,7 +369,7 @@ paths:
         before `expiry`, or the `exp-` name during the grace period.
         One update deletes both, so a revoke during the rename still
         clears the key. The scheduled delete of the `exp-` name at
-        `expiry` plus `REFRESH_GRACE` does not apply. A revoked cert
+        `expiry` plus `refresh_grace` does not apply. A revoked cert
         cannot be refreshed.
 
         Verifiers MUST check `expiry` and MUST NOT treat a published key
@@ -452,8 +452,9 @@ components:
       required: [payload, key]
       description: |
         `payload` is required and is copied into the cert unchanged.
-        `payload.domain` and `payload.until` are mandatory.
-        The issuer does not change `until`. It caps `expiry`.
+        `payload.domain` is mandatory. `payload.until` is mandatory when
+        `payload.cert` is a non-empty list, and optional otherwise.
+        The issuer does not change `until`. When it is set, it caps `expiry`.
       properties:
         alg:
           type: string
@@ -475,9 +476,11 @@ components:
           description: |
             Optional lifetime in whole seconds.
             `expiry` becomes `start` plus this value, and not after
-            `payload.until`.
-            If omitted, the default is 7776000 (90 days).
-            Outside the configured `MIN_LIFETIME` and `MAX_LIFETIME`
+            `payload.until` when that is set.
+            If omitted, a non-empty `payload.cert` uses `cert_default_lifetime`
+            (7776000, 90 days). An absent or empty `cert` uses
+            `non_cert_default_lifetime` (3600, one hour).
+            Outside the configured `min_lifetime` and `max_lifetime`
             is error `lifetime_out_of_range`.
             Not copied into the cert.
           examples: [3600]
@@ -545,7 +548,7 @@ components:
         pubkey:
           type: string
           description: |
-            `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+            `<4x8>[.server_id]`, for example `<4x8>.iss1`.
             Query the Key FQDN.
           examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1"]
         issuer:
@@ -564,7 +567,7 @@ components:
             On issue, the signed value is the client's string, or `api` when the client omitted it.
             On refresh, the signed value is the issuer's current `api`.
             If that value changes, the previous endpoint must keep serving refreshes
-            for `MAX_LIFETIME` plus `REFRESH_GRACE` seconds.
+            for `max_lifetime` plus `refresh_grace` seconds.
           examples: ["api", "https://api.example.com"]
         start:
           type: integer
@@ -576,7 +579,7 @@ components:
             Verifiers MUST check this and MUST NOT treat a published
             key as proof of validity. At this time the key moves to
             the `exp-` name. That name stays until this time plus
-            `REFRESH_GRACE`, unless the cert is revoked.
+            `refresh_grace`, unless the cert is revoked.
             `start` plus the accepted lifetime, or `payload.until`
             when that contract end is sooner.
         payload:
@@ -592,14 +595,17 @@ components:
     Payload:
       type: object
       additionalProperties: true
-      required: [domain, until, cert]
+      required: [domain]
       description: |
         Client data, copied unchanged.
         `domain` is the domain the cert is issued to. ASCII punycode,
         not raw UTF-8. It must decode (IDNA2008, then the builtin
         codec for emoji) and round-trip to the same name, ignoring case.
-        `cert` lists what the cert authorises. It must be a non-empty
-        list of strings. An age cert uses `age_<min>-<max>` or `age_<min>+`,
+        `cert` lists what the cert authorises. When present it is a
+        list of strings. A non-empty list means this is a cert, and
+        `until` is then required. An absent or empty list is not a cert:
+        `until` is optional and an omitted `lifetime` is one hour.
+        An age cert uses `age_<min>-<max>` or `age_<min>+`,
         for example `age_18-20` or `age_21+`.
         `permit` lists domains it may be submitted to. It must be a list
         of strings when present. The signed payload keeps the list as sent.
@@ -608,9 +614,9 @@ components:
         Entries match the endpoint host exactly.
         `color` and `label` are display only and are copied as sent.
         `req` is not a cert field. A payload that carries it is rejected.
-        `until` is the contract end, Unix seconds. It must be after `start`.
-        The issuer does not change it. If it is sooner than `start` plus
-        `lifetime`, it caps `expiry`.
+        `until` is the contract end, Unix seconds. When set it must be
+        after `start`. The issuer does not change it. If it is sooner
+        than `start` plus `lifetime`, it caps `expiry`.
       properties:
         domain:
           type: string
@@ -621,15 +627,17 @@ components:
           examples: ["shop.example", "xn--bcher-kva.example", "xn--qei"]
         until:
           type: integer
-          description: Contract end, Unix seconds. Must be after `start`.
+          description: |
+            Contract end, Unix seconds. Required when `cert` is a non-empty list.
+            Must be after `start` when set.
           examples: [1893456000]
         cert:
           type: array
           items:
             type: string
-          minItems: 1
           description: |
             Types the cert authorises. A JSON list of strings, never a bare string.
+            A non-empty list requires `until`. An empty list is not a cert.
             Age bands are `age_13-15`, `age_16-17`, `age_18-20`, and `age_21+`.
           examples: [["age_18-20"]]
         permit:
@@ -674,9 +682,11 @@ components:
         lifetime:
           type: integer
           description: |
-            Optional. Whole seconds, from `MIN_LIFETIME` to `MAX_LIFETIME`.
-            Omitted means the configured default. Not copied into the new cert.
-            `expiry` is still capped at `payload.until`.
+            Optional. Whole seconds, from `min_lifetime` to `max_lifetime`.
+            Omitted means `cert_default_lifetime` when the copied payload has a
+            non-empty `cert` list, otherwise `non_cert_default_lifetime`.
+            Not copied into the new cert.
+            `expiry` is still capped at `payload.until` when that is set.
           examples: [3600]
         key:
           type: string
@@ -714,10 +724,9 @@ components:
           type: string
           description: |
             `unsupported_alg` when `alg` is set and is not `ES256` or `ES384`.
-            `lifetime_out_of_range` when `lifetime` is outside `MIN_LIFETIME`..`MAX_LIFETIME`.
+            `lifetime_out_of_range` when `lifetime` is outside `min_lifetime`..`max_lifetime`.
             `missing_domain` when `payload.domain` is absent.
-            `missing_until` when `payload.until` is absent.
-            `missing_cert` when `payload.cert` is absent or empty.
+            `missing_until` when `payload.cert` is a non-empty list and `payload.until` is absent.
             `bad_domain` when `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form.
             `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
             `dnssec_bogus` when a DNSSEC signature on the chain did not validate.

@@ -99,7 +99,7 @@ def test_refresh_before_expiry_reads_the_live_name(tmp_path):
 
 def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
     grace = 80
-    cfg = settings(tmp_path, refresh_grace=grace, default_lifetime=30)
+    cfg = settings(tmp_path, refresh_grace=grace, cert_default_lifetime=30)
     until = _NOW + 200
     cert, job = issued(
         {

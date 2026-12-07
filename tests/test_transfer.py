@@ -92,14 +92,16 @@ def test_knot_config_notifies_and_allows_transfer(tmp_path):
     assert "action: update" in text
 
 
-def test_load_reads_notify_and_allow(monkeypatch):
-    monkeypatch.setenv("ISSUER", "example.com")
-    monkeypatch.setenv("NOTIFY", "192.0.2.9:5353")
-    monkeypatch.setenv("ALLOW_TRANSFER", "10.2.0.0/16")
-    loaded = Settings.load()
+def test_load_reads_notify_and_allow(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "issuer: example.com\nnotify:\n  - 192.0.2.9:5353\nallow_transfer:\n  - 10.2.0.0/16\n",
+        encoding="utf-8",
+    )
+    loaded = Settings.load(path)
     assert loaded.notify[0].knot_address() == "192.0.2.9@5353"
     assert loaded.allow_transfer == ("10.2.0.0/16", )
 
-    monkeypatch.setenv("ALLOW_TRANSFER", "192.0.2.9:53")
+    path.write_text("issuer: example.com\nallow_transfer:\n  - 192.0.2.9:53\n", encoding="utf-8")
     with pytest.raises(ConfigError):
-        Settings.load()
+        Settings.load(path)

@@ -1,0 +1,17 @@
+# Copy to /opt/data/etc/config.yaml.
+# issuer is required. Replace example.com with the domain this server
+# controls. Every other key may be left out; the built-in default is used.
+# A missing issuer, or a bad value, is logged to syslog and start-up stops.
+issuer: example.com
+# server_id: iss1
+# min_lifetime: 60
+# max_lifetime: 7776000
+# cert_default_lifetime: 7776000
+# non_cert_default_lifetime: 3600
+# refresh_grace: 2592000
+# doh_api: https://api.isthisyou.org
+# notify:
+#   - 192.0.2.10:5353
+# allow_transfer:
+#   - 192.0.2.10
+#   - 10.0.0.0/8

@@ -1,23 +1,33 @@
 """Runtime settings.
 
-Only a few values come from the environment. Ports, the signature
-algorithm, and the TXT TTL are fixed in code.
+Values come from ``/opt/data/etc/config.yaml``. A missing file is an
+empty mapping. Every key has a built-in default except ``issuer``,
+which names the zone and has no safe stand-in. A missing ``issuer``
+is a start-up error. Ports, the signature algorithm, and the TXT TTL
+are fixed in code.
+
+``SYSLOG_SERVER`` and ``SYSLOG_STDOUT`` stay in the environment. The
+syslog start script reads them before Python runs.
 """
 
 from __future__ import annotations
 
-import os
+import logging
+import logging.handlers
+import sys
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from cert_issuer.transfer import NotifyTarget, parse_allow_transfer, parse_notify
 
 # Seconds. A requested lifetime must fall inside min..max.
-# 90 days is the span used when the request omits lifetime.
 LIFETIME_FLOOR = 1
 DEFAULT_MIN_LIFETIME = 60
-DEFAULT_LIFETIME = 90 * 86400
+CERT_DEFAULT_LIFETIME = 90 * 86400
+NON_CERT_DEFAULT_LIFETIME = 3600
 DEFAULT_MAX_LIFETIME = 90 * 86400
 LIFETIME_CEILING = 366 * 86400
 
@@ -48,6 +58,21 @@ DEFAULT_DOH_API = "https://api.isthisyou.org"
 
 DATA_DIR = Path("/opt/data")
 RUN_DIR = Path("/run/knot")
+CONFIG_PATH = DATA_DIR / "etc" / "config.yaml"
+
+# Keys /opt/data/etc/config.yaml may set. Anything else is a start-up error.
+_CONFIG_KEYS = frozenset({
+    "issuer",
+    "server_id",
+    "min_lifetime",
+    "max_lifetime",
+    "cert_default_lifetime",
+    "non_cert_default_lifetime",
+    "refresh_grace",
+    "notify",
+    "allow_transfer",
+    "doh_api",
+})
 
 
 class ConfigError(ValueError):
@@ -60,7 +85,8 @@ class Settings:
     server_id: str
     min_lifetime: int
     max_lifetime: int
-    default_lifetime: int
+    cert_default_lifetime: int
+    non_cert_default_lifetime: int = NON_CERT_DEFAULT_LIFETIME
     spool_dir: Path = DATA_DIR / "spool"
     live_dir: Path = DATA_DIR / "live"
     pending_dir: Path = DATA_DIR / "pending"
@@ -98,38 +124,38 @@ class Settings:
         return self.zone_dir / f"{self.zone}.zone"
 
     @classmethod
-    def load(cls) -> Settings:
-        issuer = _hostname(_optional("ISSUER", "example.com"), "ISSUER")
-        server_raw = os.environ.get("SERVER_ID", "").strip()
-        server_id = "" if server_raw == "" else _hostname(server_raw, "SERVER_ID")
-        minimum = _seconds("MIN_LIFETIME", DEFAULT_MIN_LIFETIME)
-        maximum = _seconds("MAX_LIFETIME", DEFAULT_MAX_LIFETIME)
-        default = _seconds("DEFAULT_LIFETIME", DEFAULT_LIFETIME)
+    def load(cls, path: Path | None = None) -> Settings:
+        raw = _read_config(CONFIG_PATH if path is None else path)
+        issuer = _hostname(_required_text(raw, "issuer"), "issuer")
+        server_raw = _text(raw, "server_id", "")
+        server_id = "" if server_raw == "" else _hostname(server_raw, "server_id")
+        minimum = _whole(raw, "min_lifetime", DEFAULT_MIN_LIFETIME)
+        maximum = _whole(raw, "max_lifetime", DEFAULT_MAX_LIFETIME)
+        cert_default = _whole(raw, "cert_default_lifetime", CERT_DEFAULT_LIFETIME)
+        non_cert_default = _whole(raw, "non_cert_default_lifetime", NON_CERT_DEFAULT_LIFETIME)
         if minimum < LIFETIME_FLOOR or minimum > LIFETIME_CEILING:
-            raise ConfigError(f"MIN_LIFETIME must be from {LIFETIME_FLOOR} to {LIFETIME_CEILING} seconds")
+            raise ConfigError(f"min_lifetime must be from {LIFETIME_FLOOR} to {LIFETIME_CEILING} seconds")
         if maximum < minimum or maximum > LIFETIME_CEILING:
-            raise ConfigError(f"MAX_LIFETIME must be from {minimum} to {LIFETIME_CEILING} seconds")
-        if default < minimum or default > maximum:
-            raise ConfigError("DEFAULT_LIFETIME must be from MIN_LIFETIME to MAX_LIFETIME")
-        grace = _seconds("REFRESH_GRACE", DEFAULT_REFRESH_GRACE)
-        if grace > LIFETIME_CEILING:
-            raise ConfigError(f"REFRESH_GRACE must be from 0 to {LIFETIME_CEILING} seconds")
+            raise ConfigError(f"max_lifetime must be from {minimum} to {LIFETIME_CEILING} seconds")
+        if cert_default < minimum or cert_default > maximum:
+            raise ConfigError("cert_default_lifetime must be from min_lifetime to max_lifetime")
+        if non_cert_default < minimum or non_cert_default > maximum:
+            raise ConfigError("non_cert_default_lifetime must be from min_lifetime to max_lifetime")
+        grace = _whole(raw, "refresh_grace", DEFAULT_REFRESH_GRACE)
+        if grace < 0 or grace > LIFETIME_CEILING:
+            raise ConfigError(f"refresh_grace must be from 0 to {LIFETIME_CEILING} seconds")
         return cls(
             issuer=issuer,
             server_id=server_id,
             min_lifetime=minimum,
             max_lifetime=maximum,
-            default_lifetime=default,
-            notify=parse_notify(os.environ.get("NOTIFY", "")),
-            allow_transfer=parse_allow_transfer(os.environ.get("ALLOW_TRANSFER", "")),
-            doh_api=_doh_api(_optional("DOH_API", DEFAULT_DOH_API)),
+            cert_default_lifetime=cert_default,
+            non_cert_default_lifetime=non_cert_default,
+            notify=_address_list(raw, "notify", parse_notify),
+            allow_transfer=_address_list(raw, "allow_transfer", parse_allow_transfer),
+            doh_api=_doh_api(_text(raw, "doh_api", DEFAULT_DOH_API)),
             refresh_grace=grace,
         )
-
-
-def _optional(name: str, default: str) -> str:
-    raw = os.environ.get(name, "").strip()
-    return default if raw == "" else raw
 
 
 def _doh_api(value: str) -> str:
@@ -140,17 +166,116 @@ def _doh_api(value: str) -> str:
         text = DEFAULT_DOH_API
     parts = urllib.parse.urlsplit(text)
     if parts.scheme not in ("http", "https") or parts.netloc == "" or parts.query or parts.fragment:
-        raise ConfigError("DOH_API must be an http or https base URL")
+        raise ConfigError("doh_api must be an http or https base URL")
     return text
 
 
-def _seconds(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if raw == "":
+def _read_config(path: Path) -> dict:
+    """The config mapping. A missing file is an empty mapping."""
+
+    if not path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"config.yaml is not valid YAML: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigError("config.yaml must be a mapping")
+    unknown = sorted(key for key in loaded if key not in _CONFIG_KEYS)
+    if unknown:
+        raise ConfigError("config.yaml has an unknown key: " + ", ".join(unknown))
+    return loaded
+
+
+def log_startup(exc: BaseException | str) -> None:
+    """One line on stderr, and the same line to syslog when it is up."""
+
+    text = str(exc).strip() or "start-up failed"
+    message = text if text.startswith("cert-issuer:") else f"cert-issuer: {text}"
+    print(message, file=sys.stderr)
+    syslog_line(message)
+
+
+def syslog_line(text: str) -> None:
+    """Send one line to ``/dev/log``. No socket, or a failed send, is ignored."""
+
+    message = " ".join(text.split())
+    if message == "" or not Path("/dev/log").is_socket():
+        return
+    try:
+        handler = logging.handlers.SysLogHandler(address="/dev/log")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("cert_issuer.startup")
+    logger.setLevel(logging.ERROR)
+    logger.handlers[:] = [handler]
+    logger.propagate = False
+    try:
+        logger.error(message)
+    except OSError:
+        return
+
+
+def load_checked() -> Settings:
+    """Load settings. A bad config is logged, then the process exits 1.
+
+    The start scripts turn that exit into ``exec sleep``.
+    """
+
+    try:
+        return Settings.load()
+    except ConfigError as exc:
+        log_startup(exc)
+        raise SystemExit(1) from exc
+
+
+def _required_text(raw: dict, name: str) -> str:
+    if name not in raw or raw[name] is None:
+        raise ConfigError(f"{name} is required in config.yaml")
+    value = raw[name]
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    text = value.strip()
+    if text == "":
+        raise ConfigError(f"{name} is required in config.yaml")
+    return text
+
+
+def _text(raw: dict, name: str, default: str) -> str:
+    if name not in raw or raw[name] is None:
         return default
-    if not raw.isdigit():
+    value = raw[name]
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    return value.strip()
+
+
+def _whole(raw: dict, name: str, default: int) -> int:
+    if name not in raw or raw[name] is None:
+        return default
+    value = raw[name]
+    if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(f"{name} must be a whole number of seconds")
-    return int(raw)
+    return value
+
+
+def _address_list(raw: dict, name: str, parse) -> tuple:
+    if name not in raw or raw[name] is None:
+        return parse("")
+    value = raw[name]
+    if isinstance(value, str):
+        return parse(value)
+    if isinstance(value, list):
+        found = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ConfigError(f"{name} entries must be strings")
+            found.extend(parse(item))
+        return tuple(found)
+    raise ConfigError(f"{name} must be a list of addresses")
 
 
 def _hostname(value: str, what: str) -> str:
