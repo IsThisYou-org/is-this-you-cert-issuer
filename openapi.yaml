@@ -282,6 +282,20 @@ paths:
                   value:
                     error: bad_signature
                     message: the request signature did not verify
+        "403":
+          description: |
+            `payload.domain` was registered after the cert's `start`.
+            A failed RDAP lookup does not use this response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                reregistered:
+                  summary: the domain changed hands
+                  value:
+                    error: domain_reregistered
+                    message: payload.domain was registered after this cert was issued
         "413":
           description: The body is larger than 8192 bytes.
           content:
@@ -697,7 +711,10 @@ components:
           examples: [["*"], ["ebay.com"]]
         color:
           type: string
-          description: Display only. The spelling is `color`. Copied unchanged.
+          pattern: "^#[0-9A-Fa-f]{6}$"
+          description: |
+            Display only. When present, `#RRGGBB`. Anything else is HTTP 400.
+            Copied unchanged.
           examples: ["#336699"]
         label:
           type: string
@@ -787,7 +804,8 @@ components:
             `user_key_not_signed` when the user key has no secure TXT under `issuer`.
             `bad_signature` when the refresh signature did not verify.
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
-            `bad_request` for other refusals, including `payload.req`.
+            `domain_reregistered` when a refresh finds an RDAP registration date later than the cert `start` (HTTP 403).
+            `bad_request` for other refusals, including `payload.req` and a `color` that is not `#RRGGBB`.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["missing_domain"]
         message:

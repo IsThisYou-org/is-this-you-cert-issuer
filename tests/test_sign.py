@@ -108,16 +108,30 @@ def test_payload_is_copied_unchanged(tmp_path):
         now=_NOW,
         cert=["age_18-20"],
         permit=["shop.example", "*"],
-        color="blue",
+        color="#0000FF",
         label="Shop",
         note={"n": 1},
     )
     cert, _job = _issue(tmp_path, {"payload": payload})
     assert cert["payload"] == payload
+    assert cert["payload"]["color"] == "#0000FF"
     assert cert["payload"]["domain"] == "signed.example"
     assert cert["payload"]["until"] == _NOW + 1_000_000
     assert "cert" not in cert
     assert "permit" not in cert
+
+
+def test_color_must_be_web_hex(tmp_path):
+    kept = claim(now=_NOW, color="#3366Aa")
+    cert, _job = _issue(tmp_path, {"payload": kept})
+    assert cert["payload"]["color"] == "#3366Aa"
+    assert cert["payload"] == kept
+    for bad in ("blue", "#fff", "#336699aa", "336699", "#33669g", 1, None):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": claim(now=_NOW, color=bad)})
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
+        assert "#RRGGBB" in str(caught.value)
 
 
 def test_list_field_string_is_rejected(tmp_path):

@@ -48,7 +48,7 @@ Fields inside `payload`:
 | `until` | when `cert` is a non-empty list | Contract end, Unix seconds. Must be after `start`. Optional when `cert` is absent or empty. |
 | `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
 | `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
-| `color` | no | Display only. The spelling is `color`. Copied unchanged. |
+| `color` | no | Display only. When present it must be `#RRGGBB`. Anything else is HTTP 400. The value is copied unchanged. |
 | `label` | no | Display only. Copied unchanged. |
 
 `cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
@@ -102,7 +102,8 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, or `payload.until` is not a whole number. |
+| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, `payload.color` not `#RRGGBB`, or `payload.until` is not a whole number. |
+| 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 | 503 | `lookup_unavailable` | The DNSSEC lookup did not complete. The domain was not rejected. |
 
@@ -160,6 +161,7 @@ The issuer checks, and keeps no record of the cert:
 1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `refresh_grace`. The TXT must validate under DNSSEC.
 2. The request signature validates under `issuer`, as above. When the cert has `payload.domain`, `issuer` is that domain.
 3. When `payload.until` is set, `start` is before it. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published. A payload with no `until` has no contract end.
+4. When `payload.domain` is set, its RDAP `registration` event is read. The server comes from the IANA bootstrap file at `https://data.iana.org/rdap/dns.json`. If that date is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. If the TLD has no RDAP server, the response has no registration event, or the lookup fails or times out (5 seconds), the refresh continues and a warning is logged.
 
 It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. The old key stays published until the new cert is acked. That ack removes it, including the `exp-` name if the key has already moved. Revoke deletes a published key immediately, and a revoked cert cannot be refreshed.
 

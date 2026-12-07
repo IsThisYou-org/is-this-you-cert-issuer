@@ -13,6 +13,7 @@ The issuer keeps no cert store. The new key waits for its own ack.
 from __future__ import annotations
 
 import base64
+import re
 import time
 from pathlib import Path
 
@@ -49,6 +50,7 @@ from dnssec_validator import (
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import decode, generate, verify
 from cert_issuer.pending import ACK_WINDOW, PendingStore
+from cert_issuer.rdap import registration_time
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
 from cert_issuer.spool import decode_job, encode_job, pending, queue_delete, submit
 from cert_issuer.zone import absolute_text, parent_text, soa_text
@@ -64,6 +66,7 @@ _REFRESH_PAYLOAD = frozenset({"cert", "lifetime"})
 _SIGNED_WINDOW = 3600
 # When present, these payload fields are lists of strings. Not rewritten.
 _LIST_FIELDS = ("cert", "permit")
+_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _HTTPS = "https://"
 _REFRESH_PATH = "/v1/certs/refresh"
 
@@ -133,6 +136,7 @@ def refresh_cert(
     _payload_fields(signed, _REFRESH_PAYLOAD)
     old = _old_cert(signed["payload"]["cert"], settings, resolve, start)
     _same_holder(signed, old)
+    _registration_guard(old)
     until = _read_until(old["payload"], start, required=_is_cert(old["payload"]))
     lifetime = _lifetime(signed["payload"], settings, _default_lifetime(settings, old["payload"]))
     return _sign_new(
@@ -615,6 +619,7 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
         raise IssueError(400, "bad_request", "payload.req belongs on a challenge, not a cert")
     copied = dict(supplied)
     _check_lists(copied)
+    _check_color(copied)
     cert = _is_cert(copied)
     if cert and "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
@@ -646,6 +651,31 @@ def _require_ds(domain: str, lookup) -> None:
         _ask(lookup, domain, "DS")
     except (LookupError, ApiError) as exc:
         _raise_walk(exc, code="domain_not_signed", message="payload.domain has no DNSSEC-signed DS record")
+
+
+def _registration_guard(cert: dict) -> None:
+    """Refuse a refresh when the domain was registered after ``cert.start``.
+
+    A missing RDAP answer does not refuse the refresh. ``registration_time``
+    logs that case.
+    """
+
+    domain = cert["payload"].get("domain")
+    if not isinstance(domain, str) or domain == "":
+        return
+    registered = registration_time(domain)
+    if registered is not None and registered > int(cert["start"]):
+        raise IssueError(403, "domain_reregistered", "payload.domain was registered after this cert was issued")
+
+
+def _check_color(payload: dict) -> None:
+    """``color``, when present, is ``#RRGGBB``. The value is not rewritten."""
+
+    if "color" not in payload:
+        return
+    value = payload["color"]
+    if not isinstance(value, str) or _COLOR.fullmatch(value) is None:
+        raise IssueError(400, "bad_request", "payload.color must be #RRGGBB")
 
 
 def _check_lists(payload: dict) -> None:

@@ -101,6 +101,32 @@ def test_refresh_before_expiry_reads_the_live_name(tmp_path):
     assert expired_key_name(cert["pubkey"], cert["issuer"]) not in seen
 
 
+def test_reregistered_domain_refuses_the_refresh(tmp_path, monkeypatch):
+    cfg = settings(tmp_path)
+    cert, job = issued({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    user = ec.generate_private_key(ec.SECP384R1())
+    user_name = generate("user.example", _NOW)
+    monkeypatch.setattr("cert_issuer.issue.registration_time", lambda domain: _NOW + 1)
+    with pytest.raises(IssueError) as caught:
+        refresh_cert(
+            _request(user, user_name, cert),
+            cfg,
+            now=_NOW + 5,
+            lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
+        )
+    assert caught.value.status == 403
+    assert caught.value.error == "domain_reregistered"
+
+    monkeypatch.setattr("cert_issuer.issue.registration_time", lambda domain: _NOW)
+    refreshed, _job = refresh_cert(
+        _request(user, user_name, cert, now=_NOW + 5),
+        cfg,
+        now=_NOW + 5,
+        lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
+    )
+    assert refreshed["payload"] == cert["payload"]
+
+
 def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
     grace = 80
     cfg = settings(tmp_path, refresh_grace=grace, cert_default_lifetime=30)
