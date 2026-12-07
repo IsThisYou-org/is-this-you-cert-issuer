@@ -12,8 +12,8 @@ import dns.rdatatype
 from flask import Flask, jsonify, request
 
 from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.doh import fetch
 from cert_issuer.issue import IssueError, issue_cert, refresh_cert
+from dnssec_validator import DohClient
 from cert_issuer.spool import submit
 
 log = logging.getLogger("cert_issuer")
@@ -23,7 +23,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
     settings = settings or Settings.load()
     spool = spool_dir if spool_dir is not None else settings.spool_dir
     dns_ok = check_dns if check_dns is not None else (lambda: _soa_ok(settings))
-    resolve = lookup if lookup is not None else (lambda name, rrtype: fetch(settings.doh_api, name, rrtype))
+    resolve = lookup if lookup is not None else DohClient(settings.doh_api, timeout=8)
 
     app = Flask("cert_issuer")
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES

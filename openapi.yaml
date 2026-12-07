@@ -54,10 +54,13 @@ paths:
         back the same way and must match the submitted name, ignoring
         case. A name that is not in canonical form is `bad_domain`.
 
-        The issuer then requires a DNSSEC-validated DS (`AD` set) from
-        the JSON DoH API. No DS, or an insecure answer, is
-        `domain_not_signed`. A timeout or upstream failure is HTTP 503
-        `lookup_unavailable`, which is not a rejection of the domain.
+        The issuer then validates a DS with the dns-host chain walk.
+        The JSON DoH API only fetches records (`rd=0`, `do=1`). Its `AD`
+        bit is not used. ICANN starts from the IANA root KSKs. A
+        Handshake TLD is trusted from the DS the API reads with no
+        `servers` parameter. No validated DS is `domain_not_signed`.
+        A bad signature is `dnssec_bogus`. A timeout or upstream failure
+        is HTTP 503 `lookup_unavailable`, which is not a rejection.
 
         Publication is asynchronous. The response comes back when the
         spool file is written. The TXT record appears a moment later.
@@ -120,10 +123,15 @@ paths:
                     error: bad_domain
                     message: payload.domain is not in canonical form
                 notSigned:
-                  summary: no DNSSEC-validated DS
+                  summary: no validated DS
                   value:
                     error: domain_not_signed
                     message: payload.domain has no DNSSEC-signed DS record
+                bogus:
+                  summary: a DNSSEC signature did not validate
+                  value:
+                    error: dnssec_bogus
+                    message: DS signature did not validate
                 contract:
                   summary: contract end is not after start
                   value:
@@ -163,9 +171,9 @@ paths:
         The body carries the old signed cert and a signature from one
         of the user's single-use keys published under `payload.domain`.
         The issuer keeps no cert store. It checks that the old cert is
-        one it signed and that the key is still published with `AD` set,
-        that the request signature validates under `payload.domain`
-        with DNSSEC, and that now is before `payload.until`.
+        one it signed and that the key's TXT still validates under the
+        DNSSEC walk, that the request signature validates under
+        `payload.domain`, and that now is before `payload.until`.
 
         The new cert has a new single-use `pubkey`, the same payload,
         and the issuer's current `api`. `expiry` is the new `start`
@@ -476,7 +484,8 @@ components:
             `missing_until` when `payload.until` is absent.
             `missing_cert` when `payload.cert` is absent or empty.
             `bad_domain` when `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form.
-            `domain_not_signed` when there is no DNSSEC-validated DS.
+            `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
+            `dnssec_bogus` when a DNSSEC signature on the chain did not validate.
             `contract_expired` when `payload.until` is not after `start`, including a refresh after `until`.
             `trailing_dot` when `api` ends with a dot.
             `not_a_list` when `cert` or `permit` is present and is not a list of strings.

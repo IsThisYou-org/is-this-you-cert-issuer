@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import time
-from collections.abc import Callable
 
 import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -19,8 +18,28 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
-from cert_issuer.doh import DohUnavailable, Insecure, fetch, require_secure_ds, require_secure_txt
 from cert_issuer.domain import DomainError, check_domain
+from dnssec_validator import (
+    ApiError,
+    AuthenticatedAbsence,
+    BadSignature,
+    DohClient,
+    DsMismatch,
+    DsNotAuthenticated,
+    DsUnsigned,
+    ExpiredSignature,
+    InsecureDelegation,
+    Lookup,
+    LookupError,
+    NameDoesNotExist,
+    NoDelegation,
+    SignatureMissing,
+    TldMissingAtRoot,
+    authenticate_parent,
+    authenticated_rrset,
+    default_settings,
+    normalise_name,
+)
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import decode, generate, verify
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
@@ -36,7 +55,7 @@ _LIST_FIELDS = ("cert", "permit")
 _HTTPS = "https://"
 _REFRESH_PATH = "/v1/certs/refresh"
 
-Lookup = Callable[[str, str], dict]
+# A real resolver is a ``dnssec_validator.Lookup``. Issuer tests pass a callable.
 
 
 class IssueError(Exception):
@@ -145,14 +164,10 @@ def refresh_url(api: str, issuer: str) -> str:
     return api_url(api, issuer) + _REFRESH_PATH
 
 
-def _lookup(settings: Settings, lookup: Lookup | None) -> Lookup:
+def _lookup(settings: Settings, lookup):
     if lookup is not None:
         return lookup
-
-    def resolve(name: str, rrtype: str) -> dict:
-        return fetch(settings.doh_api, name, rrtype)
-
-    return resolve
+    return DohClient(settings.doh_api, timeout=8)
 
 
 def _clock(now: int | None) -> int:
@@ -302,14 +317,11 @@ def _until(payload: dict, start: int) -> int:
     return until
 
 
-def _require_ds(domain: str, lookup: Lookup) -> None:
+def _require_ds(domain: str, lookup) -> None:
     try:
-        message = lookup(domain, "DS")
-        require_secure_ds(message, domain)
-    except DohUnavailable as exc:
-        raise IssueError(503, "lookup_unavailable", "the DNSSEC lookup did not complete") from exc
-    except Insecure as exc:
-        raise IssueError(400, "domain_not_signed", "payload.domain has no DNSSEC-signed DS record") from exc
+        _ask(lookup, domain, "DS")
+    except (LookupError, ApiError) as exc:
+        _raise_walk(exc, code="domain_not_signed", message="payload.domain has no DNSSEC-signed DS record")
 
 
 def _check_lists(payload: dict) -> None:
@@ -327,7 +339,7 @@ def _check_lists(payload: dict) -> None:
             raise IssueError(400, "not_a_list", f"{name} must be a list of strings")
 
 
-def _old_cert(cert: object, settings: Settings, lookup: Lookup) -> dict:
+def _old_cert(cert: object, settings: Settings, lookup) -> dict:
     """The presented cert, after its signature has been checked."""
 
     if not isinstance(cert, dict) or not isinstance(cert.get("sig"), str):
@@ -360,14 +372,11 @@ def _old_cert(cert: object, settings: Settings, lookup: Lookup) -> dict:
     return cert
 
 
-def _verify_issuer_key(signed: dict, signature: str, full_name: str, lookup: Lookup) -> None:
+def _verify_issuer_key(signed: dict, signature: str, full_name: str, lookup) -> None:
     try:
-        message = lookup(full_name, "TXT")
-        records = require_secure_txt(message, full_name)
-    except DohUnavailable as exc:
-        raise IssueError(503, "lookup_unavailable", "the DNSSEC lookup did not complete") from exc
-    except Insecure as exc:
-        raise IssueError(400, "cert_key_invalid", "the cert's published key did not validate") from exc
+        records = _ask(lookup, full_name, "TXT")
+    except (LookupError, ApiError) as exc:
+        _raise_walk(exc, code="cert_key_invalid", message="the cert's published key did not validate")
     saw_key = False
     data = canonicalize(signed)
     for strings in records:
@@ -404,12 +413,9 @@ def _verify_user(body: dict, full_name: str, lookup: Lookup) -> None:
     except (TypeError, ValueError) as exc:
         raise IssueError(400, "bad_request", "request could not be canonicalised") from exc
     try:
-        message = lookup(full_name, "TXT")
-        records = require_secure_txt(message, full_name)
-    except DohUnavailable as exc:
-        raise IssueError(503, "lookup_unavailable", "the DNSSEC lookup did not complete") from exc
-    except Insecure as exc:
-        raise IssueError(400, "user_key_not_signed", "the user key did not validate under payload.domain") from exc
+        records = _ask(lookup, full_name, "TXT")
+    except (LookupError, ApiError) as exc:
+        _raise_walk(exc, code="user_key_not_signed", message="the user key did not validate under payload.domain")
     saw_key = False
     for strings in records:
         parsed = _parse_txt_key(strings)
@@ -421,6 +427,44 @@ def _verify_user(body: dict, full_name: str, lookup: Lookup) -> None:
     if saw_key:
         raise IssueError(400, "bad_signature", "the request signature did not verify")
     raise IssueError(400, "user_key_not_signed", "the user key did not validate under payload.domain")
+
+
+_INSECURE = (
+    InsecureDelegation,
+    DsNotAuthenticated,
+    NameDoesNotExist,
+    TldMissingAtRoot,
+    NoDelegation,
+    AuthenticatedAbsence,
+)
+_BOGUS = (BadSignature, ExpiredSignature, DsMismatch, DsUnsigned, SignatureMissing)
+
+
+def _ask(lookup, name: str, rdtype: str):
+    """Run the dns-host walk, or a test callable that skips it."""
+
+    if isinstance(lookup, Lookup):
+        settings = default_settings()
+        if rdtype == "DS":
+            delegation = authenticate_parent(lookup, settings, normalise_name(name))
+            if delegation.proved_ds_absent or delegation.ds_rrset is None:
+                raise InsecureDelegation(403, "parent_chain_invalid", f"insecure delegation at {name}")
+            return None
+        rrset = authenticated_rrset(lookup, settings, name, rdtype)
+        return [[part.decode("ascii") for part in rdata.strings] for rdata in rrset]
+    return lookup(name, rdtype)
+
+
+def _raise_walk(exc: Exception, *, code: str, message: str) -> None:
+    if isinstance(exc, LookupError) or (isinstance(exc, ApiError) and exc.status == 503):
+        raise IssueError(503, "lookup_unavailable", "the DNSSEC lookup did not complete") from exc
+    if isinstance(exc, _BOGUS):
+        raise IssueError(400, "dnssec_bogus", exc.message) from exc
+    if isinstance(exc, _INSECURE) or (isinstance(exc, ApiError) and exc.error == "parent_ds_missing"):
+        raise IssueError(400, code, message) from exc
+    if isinstance(exc, ApiError):
+        raise IssueError(400, "dnssec_bogus", exc.message) from exc
+    raise exc
 
 
 def _parse_txt_key(strings: list[str]) -> tuple[Algorithm, ec.EllipticCurvePublicKey] | None:

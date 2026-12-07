@@ -30,17 +30,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from cert_issuer.client import post_json  # noqa: E402
-from cert_issuer.doh import DohUnavailable, Insecure, fetch, require_secure_ds  # noqa: E402
 from cert_issuer.issue import api_url, full_key_name  # noqa: E402
 from cert_issuer.jcs import canonicalize  # noqa: E402
 from cert_issuer.names import generate, verify  # noqa: E402
 
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
-STUB_NAME = os.environ.get("STUB_CONTAINER", "ity-doh-stub-ci")
 NET = "ity-ci-axfr"
-STUB_IP = "172.29.40.30"
-STUB_PORT = 8081
 ISSUER_IP = "172.29.40.10"
 NOTIFY_IP = "172.29.40.20"
 ISSUER = "example.com"
@@ -48,8 +44,8 @@ SERVER_ID = "iss1"
 ZONE = f"{SERVER_ID}.{ISSUER}"
 LIFETIME = 25
 DOMAIN = "iana.org"
-MISSING = "no-such-label-xyz.iana.org"
-DOH = "https://api.isthisyou.org"
+UNSIGNED = "wikipedia.org"
+HANDSHAKE = "james.webmail"
 UNTIL = 0
 
 
@@ -59,27 +55,21 @@ def main() -> None:
     logs = ""
     try:
         _remove()
-        secure = _public_has_secure_ds(DOMAIN)
-        doh_api = None
-        if not secure:
-            doh_api = f"http://{STUB_IP}:{STUB_PORT}"
-            print("public JSON DoH did not return a secure DS; publication uses a local stub")
-        _run(doh_api)
+        _run()
         http_port, dns_port = _ports()
         _wait_health(http_port)
         _check_axfr()
-        _real_lookup_inside()
         _expect_bad_domain(http_port)
-        if secure:
-            _expect_error(http_port, MISSING, "domain_not_signed")
+        _expect_error(http_port, UNSIGNED, "domain_not_signed")
         certs = []
         posts = (
-            ("ES384", None),
-            ("ES256", "api.example.com"),
+            ("ES384", None, DOMAIN),
+            ("ES256", "api.example.com", DOMAIN),
+            ("ES384", None, HANDSHAKE),
         )
-        for alg, api in posts:
-            cert = _post(http_port, alg, api)
-            _check_cert_shape(cert, api)
+        for alg, api, domain in posts:
+            cert = _post(http_port, alg, api, domain)
+            _check_cert_shape(cert, api, domain)
             full = full_key_name(cert["pubkey"], cert["issuer"])
             strings = _wait_txt(dns_port, full)
             _check_dig(dns_port, full)
@@ -97,11 +87,9 @@ def main() -> None:
         _remove()
 
 
-def _run(doh_api: str | None = None) -> None:
+def _run() -> None:
     subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     subprocess.run(["docker", "network", "create", "--subnet", "172.29.40.0/24", NET], check=True)
-    if doh_api is not None:
-        _start_stub()
     command = [
         "docker",
         "run",
@@ -130,10 +118,12 @@ def _run(doh_api: str | None = None) -> None:
         f"NOTIFY={NOTIFY_IP}:5353",
         "-e",
         f"ALLOW_TRANSFER={ISSUER_IP}",
+        "--network",
+        NET,
+        "--ip",
+        ISSUER_IP,
+        IMAGE,
     ]
-    if doh_api is not None:
-        command.extend(["-e", f"DOH_API={doh_api}"])
-    command.extend(["--network", NET, "--ip", ISSUER_IP, IMAGE])
     subprocess.run(command, check=True)
 
 
@@ -191,12 +181,12 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
-def _post(port: int, alg: str, api: str | None) -> dict:
+def _post(port: int, alg: str, api: str | None, domain: str) -> dict:
     payload = {
         "alg": alg,
         "lifetime": LIFETIME,
         "payload": {
-            "domain": DOMAIN,
+            "domain": domain,
             "until": UNTIL,
             "cert": ["age_18-20"],
             "permit": ["*"],
@@ -204,7 +194,7 @@ def _post(port: int, alg: str, api: str | None) -> dict:
     }
     if api is not None:
         payload["api"] = api
-    status, body = post_json(f"http://127.0.0.1:{port}/v1/certs", payload, timeout=20)
+    status, body = post_json(f"http://127.0.0.1:{port}/v1/certs", payload, timeout=50)
     if 300 <= status < 400:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
@@ -214,7 +204,7 @@ def _post(port: int, alg: str, api: str | None) -> dict:
     return body
 
 
-def _check_cert_shape(cert: dict, api: str | None) -> None:
+def _check_cert_shape(cert: dict, api: str | None, domain: str) -> None:
     if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert:
         raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
     expected = "api" if api is None else api
@@ -227,7 +217,7 @@ def _check_cert_shape(cert: dict, api: str | None) -> None:
     payload = cert.get("payload")
     if not isinstance(payload, dict):
         raise SystemExit("payload was not copied")
-    if payload.get("domain") != DOMAIN or payload.get("until") != UNTIL:
+    if payload.get("domain") != domain or payload.get("until") != UNTIL:
         raise SystemExit(f"domain and until were not copied: {payload}")
     if payload.get("cert") != ["age_18-20"] or payload.get("permit") != ["*"] or "req" in payload:
         raise SystemExit(f"payload was not copied: {payload}")
@@ -339,95 +329,7 @@ def _logs() -> str:
 
 def _remove() -> None:
     subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["docker", "rm", "-f", STUB_NAME],
-                   stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL,
-                   check=False)
     subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-
-def _start_stub() -> None:
-    """A JSON DoH stand-in on the test network. It reports a secure DS."""
-
-    script = ("from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
-              "import json, urllib.parse\n"
-              "class Handler(BaseHTTPRequestHandler):\n"
-              "    def do_GET(self):\n"
-              "        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)\n"
-              "        name = (query.get('name') or ['example'])[0]\n"
-              "        kind = (query.get('type') or ['A'])[0]\n"
-              "        shown = name if name.endswith('.') else name + '.'\n"
-              "        answer = []\n"
-              "        if kind == 'DS':\n"
-              "            answer = [{'name': shown, 'type': 43, 'typename': 'DS', 'data': '1 13 2 AA'}]\n"
-              "        raw = json.dumps({'Status': 0, 'AD': True, 'Answer': answer}).encode()\n"
-              "        self.send_response(200)\n"
-              "        self.send_header('Content-Type', 'application/json')\n"
-              "        self.send_header('Content-Length', str(len(raw)))\n"
-              "        self.end_headers()\n"
-              "        self.wfile.write(raw)\n"
-              "    def log_message(self, *args):\n"
-              "        return\n"
-              f"ThreadingHTTPServer(('0.0.0.0', {STUB_PORT}), Handler).serve_forever()\n")
-    subprocess.run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            STUB_NAME,
-            "--network",
-            NET,
-            "--ip",
-            STUB_IP,
-            "--read-only",
-            "--entrypoint",
-            "python3",
-            IMAGE,
-            "-c",
-            script,
-        ],
-        check=True,
-    )
-
-
-def _public_has_secure_ds(name: str) -> bool:
-    try:
-        message = fetch(DOH, name, "DS", timeout=15)
-        require_secure_ds(message, name)
-    except (DohUnavailable, Insecure):
-        return False
-    return True
-
-
-def _real_lookup_inside() -> None:
-    """The container itself asks the public JSON DoH API."""
-
-    script = ("import json\n"
-              "from cert_issuer.doh import DohUnavailable, Insecure, fetch, require_secure_ds\n"
-              "try:\n"
-              f"    missing = fetch({DOH!r}, {MISSING!r}, 'DS', timeout=15)\n"
-              "    try:\n"
-              f"        require_secure_ds(missing, {MISSING!r})\n"
-              "        print('MISSING ACCEPT')\n"
-              "    except Insecure:\n"
-              "        print('MISSING REJECT')\n"
-              f"    iana = fetch({DOH!r}, {DOMAIN!r}, 'DS', timeout=15)\n"
-              "    kinds = [item.get('typename') for item in iana.get('Answer') or []]\n"
-              "    print('IANA', json.dumps({'AD': iana.get('AD'), 'Status': iana.get('Status'), 'types': kinds}))\n"
-              "except DohUnavailable as exc:\n"
-              "    print('UNAVAILABLE', exc)\n")
-    result = subprocess.run(
-        ["docker", "exec", NAME, "python3", "-c", script],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    text = result.stdout + result.stderr
-    if "MISSING REJECT" not in text or "IANA" not in text:
-        raise SystemExit(f"real DS lookup inside the container failed:\n{text}")
-    if "UNAVAILABLE" in text:
-        raise SystemExit(f"real DS lookup did not complete:\n{text}")
 
 
 def _expect_bad_domain(port: int) -> None:
@@ -456,7 +358,7 @@ def _expect_error(port: int, domain: str, error: str) -> None:
             "cert": ["age_18-20"],
             "permit": ["*"]
         }},
-        timeout=20,
+        timeout=50,
     )
     if status != 400 or not isinstance(body, dict) or body.get("error") != error:
         raise SystemExit(f"expected {error} for {domain}: {status} {body!r}\n{_logs()}")
@@ -471,7 +373,7 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
             "pubkey": user_key,
             "sig": "AAAA"
         },
-        timeout=20,
+        timeout=50,
     )
     if 300 <= status < 400:
         raise SystemExit(f"refresh answered with a redirect: {status} {body!r}")

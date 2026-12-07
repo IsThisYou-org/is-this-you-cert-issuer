@@ -3,8 +3,8 @@
 import base64
 
 from cert_issuer.app import create_app
-from cert_issuer.doh import DohUnavailable
 from cert_issuer.record import ISSUER_ALG
+from dnssec_validator import ApiError, InsecureDelegation
 from cert_issuer.spool import pending
 from tests.helpers import claim, settings, signed_ds
 
@@ -119,8 +119,8 @@ def test_missing_payload_fields(tmp_path):
 
 def test_domain_not_signed_and_lookup_failure(tmp_path):
 
-    def insecure(name, _rrtype):
-        return {"Status": 0, "AD": False, "Answer": signed_ds(name, "DS")["Answer"]}
+    def insecure(_name, _rrtype):
+        raise InsecureDelegation(403, "parent_chain_invalid", "insecure delegation")
 
     client, _app = _client(tmp_path, lookup=insecure)
     response = client.post("/v1/certs", json={"payload": _claim()})
@@ -128,7 +128,7 @@ def test_domain_not_signed_and_lookup_failure(tmp_path):
     assert response.get_json()["error"] == "domain_not_signed"
 
     def down(_name, _rrtype):
-        raise DohUnavailable("timeout")
+        raise ApiError(503, "parent_lookup_unavailable", "timeout")
 
     client, _app = _client(tmp_path, lookup=down)
     response = client.post("/v1/certs", json={"payload": _claim()})

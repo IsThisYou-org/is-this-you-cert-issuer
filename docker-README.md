@@ -25,7 +25,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
 
-`payload.domain` must be ASCII punycode and have a DNSSEC-signed DS. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
+`payload.domain` must be ASCII punycode and have a DS that validates from the IANA root, or from a Handshake TLD anchor. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
 
 Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for at least `MAX_LIFETIME` seconds.
 

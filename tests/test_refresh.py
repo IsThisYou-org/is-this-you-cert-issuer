@@ -17,6 +17,7 @@ from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job
+from dnssec_validator import NameDoesNotExist
 from tests.helpers import claim, settings, signed_ds
 
 _NOW = 1_700_000_000
@@ -44,10 +45,10 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
         if name == full_key_name(cert["pubkey"], cert["issuer"]):
-            return _txt(name, public_key_txt(issuer_key))
+            return _rows(public_key_txt(issuer_key))
         if name == f"{user_name}.{domain}":
-            return _txt(name, _user_txt(user.public_key()))
-        raise AssertionError(name)
+            return _rows(_user_txt(user.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     body = {"cert": cert, "pubkey": user_name, "lifetime": 30}
     body["sig"] = _sign(user, ALGORITHMS["ES256"], body)
@@ -98,10 +99,10 @@ def test_bad_user_signature_and_missing_user_key(tmp_path):
 
     def lookup(name, rrtype):
         if name == full_key_name(cert["pubkey"], cert["issuer"]) and rrtype == "TXT":
-            return _txt(name, public_key_txt(issuer_key))
+            return _rows(public_key_txt(issuer_key))
         if name == f"{user_name}.{domain}" and rrtype == "TXT":
-            return _txt(name, _user_txt(user.public_key()))
-        return {"Status": 0, "AD": True, "Answer": []}
+            return _rows(_user_txt(user.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     request = _request(user, user_name, cert)
     request["sig"] = request["sig"][:-2] + ("AA" if not request["sig"].endswith("AA") else "BB")
@@ -112,8 +113,8 @@ def test_bad_user_signature_and_missing_user_key(tmp_path):
 
     def missing_user(name, rrtype):
         if name == full_key_name(cert["pubkey"], cert["issuer"]) and rrtype == "TXT":
-            return _txt(name, public_key_txt(issuer_key))
-        return {"Status": 0, "AD": False, "Answer": []}
+            return _rows(public_key_txt(issuer_key))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
         refresh_cert(_request(user, user_name, cert), cfg, now=_NOW + 5, lookup=missing_user)
@@ -169,10 +170,10 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
         if name == full_key_name(cert["pubkey"], cert["issuer"]):
-            return _txt(name, public_key_txt(issuer_key))
+            return _rows(public_key_txt(issuer_key))
         if name == f"{user_name}.{domain}":
-            return _txt(name, _user_txt(user.public_key()))
-        return {"Status": 0, "AD": True, "Answer": []}
+            return _rows(_user_txt(user.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     app = create_app(cfg, check_dns=lambda: True, lookup=lookup)
     client = app.test_client()
@@ -208,8 +209,8 @@ def _issuer_only(cert, job):
 
     def lookup(name, rrtype):
         if name == full_key_name(cert["pubkey"], cert["issuer"]) and rrtype == "TXT":
-            return _txt(name, public_key_txt(issuer_key))
-        return {"Status": 0, "AD": True, "Answer": []}
+            return _rows(public_key_txt(issuer_key))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     return lookup
 
@@ -232,16 +233,5 @@ def _user_txt(public_key):
     return dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.TXT, presentation)
 
 
-def _txt(name, rdata):
-    return {
-        "Status":
-        0,
-        "AD":
-        True,
-        "Answer": [{
-            "name": name + ".",
-            "type": 16,
-            "typename": "TXT",
-            "rdata": base64.b64encode(rdata.to_wire()).decode("ascii"),
-        }],
-    }
+def _rows(rdata):
+    return [[part.decode("ascii") for part in rdata.strings]]

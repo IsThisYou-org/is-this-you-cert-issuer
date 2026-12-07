@@ -35,7 +35,7 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 
 The name is decoded with IDNA2008 (`idna.decode`). If that rejects it, Python's builtin IDNA codec is used (`name.encode("utf-8").decode("idna")`). Emoji names such as `xn--qei` (heart) and `xn--e28h` (grinning face) take that second path. The decoded name is encoded back the same way (`idna.encode`, then `text.encode("idna")`). The result must match the submitted name, ignoring case, so `xn--Bcher-kva` is accepted and kept as sent. If it does not match, the error is HTTP 400 `bad_domain` and the message says the name is not in canonical form. `xn--qei9934e` (heart plus U+FE0F) is rejected that way. A name that does not decode is also `bad_domain`.
 
-The issuer then looks up a DS record for that name on the JSON DoH API (`DOH_API`, default `https://api.isthisyou.org`). The query is `GET {DOH_API}?name={domain}&type=DS&do=1`, with no `servers` parameter, so ICANN and Handshake names both use that API's resolver. A secure answer has `AD` set and at least one DS in the answer. Anything else that is a DNS reply (no DS, or `AD` clear) is HTTP 400 `domain_not_signed`. A timeout or an upstream failure is HTTP 503 `lookup_unavailable`. That is not a rejection of the domain.
+The issuer then validates a DS for that name with the same DNSSEC walk as [is-this-you-dns-host](https://github.com/IsThisYou-org/is-this-you-dns-host) (`docs/validation.md`). The JSON DoH API (`DOH_API`, default `https://api.isthisyou.org`) is only a fetcher. Its `AD` bit is not used. Queries are `rd=0` and `do=1`. The ICANN walk starts from the IANA root KSKs (tags 20326 and 38696) and reads the root from the public root servers via `servers=`. A Handshake TLD is an NXDOMAIN there; its DS and NS are then read with no `servers` parameter and trusted as the anchor. A validated DS means the domain is signed. A proved missing DS, or a name that does not exist, is HTTP 400 `domain_not_signed`. A signature that does not validate is HTTP 400 `dnssec_bogus`. A timeout or an upstream failure is HTTP 503 `lookup_unavailable`. That is not a rejection of the domain.
 
 `payload.until` is the contract end, Unix seconds, a whole number, and it must be after `start`. The issuer does not change that value. If it is not after `start`, the answer is HTTP 400 `contract_expired`. `expiry` is `start` plus `lifetime`, and not after `payload.until`. A cert may be shorter than the requested lifetime when the contract end is sooner. Only `MIN_LIFETIME` and `MAX_LIFETIME` bound the requested lifetime.
 
@@ -92,13 +92,14 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `missing_until` | `payload.until` is absent. |
 | 400 | `missing_cert` | `payload.cert` is absent or empty. |
 | 400 | `bad_domain` | `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form. |
-| 400 | `domain_not_signed` | The DS lookup returned no DS, or the answer was not DNSSEC-validated (`AD` clear). |
+| 400 | `domain_not_signed` | The chain proves there is no DS, or the name does not exist. |
+| 400 | `dnssec_bogus` | A DNSSEC signature on the chain did not validate. |
 | 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
 | 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
 | 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
-| 400 | `cert_key_invalid` | The cert's key is not published as a DNSSEC-validated TXT. A key deleted at `expiry` cannot be refreshed. |
-| 400 | `user_key_not_signed` | The user's single-use key has no DNSSEC-validated TXT under `payload.domain`. |
+| 400 | `cert_key_invalid` | The cert's key is not published under a validated chain. A key deleted at `expiry` cannot be refreshed. |
+| 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under `payload.domain`. |
 | 400 | `bad_signature` | The refresh signature does not verify under that key. |
 | 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
@@ -125,11 +126,11 @@ The body is JSON:
 
 There is no `reqid`. The cert's `pubkey` names it.
 
-The user's key is a TXT at `pubkey` + `.` + `payload.domain`, fetched through the same JSON DoH API with `type=TXT` and `do=1`. `AD` must be set. The TXT has the same two character-strings as an issuer key.
+The user's key is a TXT at `pubkey` + `.` + `payload.domain`. The same walk validates that TXT. It has the same two character-strings as an issuer key.
 
 The issuer checks, and keeps no record of the cert:
 
-1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key still published at the Key FQDN. That TXT must be a secure answer (`AD` set).
+1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key still published at the Key FQDN. That TXT must validate under DNSSEC.
 2. The request signature validates under `payload.domain`, as above.
 3. `start` is before `payload.until`.
 

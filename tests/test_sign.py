@@ -418,8 +418,9 @@ def test_domain_lookup_and_refusal(tmp_path):
     assert seen == [("signed.example", "DS")]
     assert cert["payload"]["domain"] == "signed.example"
 
-    def insecure(name, _rrtype):
-        return {"Status": 0, "AD": False, "Answer": signed_ds(name, "DS")["Answer"]}
+    def insecure(_name, _rrtype):
+        from dnssec_validator import InsecureDelegation
+        raise InsecureDelegation(403, "parent_chain_invalid", "insecure delegation")
 
     with pytest.raises(IssueError) as caught:
         _issue(tmp_path, _body(), lookup=insecure)
@@ -427,16 +428,17 @@ def test_domain_lookup_and_refusal(tmp_path):
     assert caught.value.error == "domain_not_signed"
 
     def empty(_name, _rrtype):
-        return {"Status": 0, "AD": True, "Answer": []}
+        from dnssec_validator import InsecureDelegation
+        raise InsecureDelegation(403, "parent_chain_invalid", "insecure delegation")
 
     with pytest.raises(IssueError) as caught:
         _issue(tmp_path, _body(), lookup=empty)
     assert caught.value.error == "domain_not_signed"
 
-    from cert_issuer.doh import DohUnavailable
+    from dnssec_validator import ApiError
 
     def down(_name, _rrtype):
-        raise DohUnavailable("timeout")
+        raise ApiError(503, "parent_lookup_unavailable", "timeout")
 
     with pytest.raises(IssueError) as caught:
         _issue(tmp_path, _body(), lookup=down)

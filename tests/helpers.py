@@ -21,20 +21,11 @@ def claim(now=_NOW, **overrides) -> dict:
 
 
 def signed_ds(name, rrtype):
-    """JSON DoH reply: one DNSSEC-validated DS at ``name``."""
+    """Test double: the walk already decided this name has a signed DS."""
 
     if rrtype != "DS":
         raise AssertionError(rrtype)
-    return {
-        "Status": 0,
-        "AD": True,
-        "Answer": [{
-            "name": f"{name}.",
-            "type": 43,
-            "typename": "DS",
-            "data": "31589 8 2 AA",
-        }],
-    }
+    return "secure"
 
 
 def settings(tmp_path, **overrides) -> Settings:
