@@ -70,7 +70,7 @@ def main() -> None:
             ("ES384", None, HANDSHAKE),
         )
         for alg, api, domain in posts:
-            cert = _post(http_port, alg, api, domain)
+            cert = _post(http_port, dns_port, alg, api, domain)
             _check_cert_shape(cert, api, domain)
             full = full_key_name(cert["pubkey"], cert["issuer"])
             strings = _wait_txt(dns_port, full)
@@ -188,7 +188,7 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
-def _post(port: int, alg: str, api: str | None, domain: str) -> dict:
+def _post(port: int, dns_port: int, alg: str, api: str | None, domain: str) -> dict:
     payload = {
         "alg": alg,
         "lifetime": LIFETIME,
@@ -210,7 +210,11 @@ def _post(port: int, alg: str, api: str | None, domain: str) -> dict:
         raise SystemExit(f"POST body was not a cert and key: {body!r}")
     cert = body["cert"]
     full = full_key_name(cert["pubkey"], cert["issuer"])
-    if _txt(port, full) is not None:
+    try:
+        already = _txt(dns_port, full)
+    except Exception:
+        already = None
+    if already is not None:
         raise SystemExit(f"key {full} was published before ack")
     _ack(port, cert, body["key"])
     return cert
