@@ -18,7 +18,7 @@ from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import ISSUER_ALG, key_ttl
 from cert_issuer.spool import decode_job
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -35,7 +35,7 @@ def _body(**overrides):
 def _issue(tmp_path, body, lookup=None, **overrides):
     if lookup is None:
         lookup = signed_ds
-    return issue_cert(body, settings(tmp_path, **overrides), now=_NOW, lookup=lookup)
+    return issued(body, settings(tmp_path, **overrides), now=_NOW, lookup=lookup)
 
 
 def test_round_trip_and_record(tmp_path):
@@ -76,18 +76,17 @@ def test_round_trip_and_record(tmp_path):
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
-    assert len(raw) == ISSUER_ALG.size * 2
+    assert len(raw) == 64
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, full, cert["expiry"])
-    assert public_key.curve.name == "secp384r1"
-    width = ISSUER_ALG.size
+    public_key = _public_key_from_job(job, full, cert["expiry"], "ES256")
+    assert public_key.curve.name == "secp256r1"
     der = encode_dss_signature(
-        int.from_bytes(raw[:width], "big"),
-        int.from_bytes(raw[width:], "big"),
+        int.from_bytes(raw[:32], "big"),
+        int.from_bytes(raw[32:], "big"),
     )
-    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
+    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
 
 
 def test_expiry_is_the_server_default(tmp_path):
@@ -292,7 +291,7 @@ def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
 def test_other_alg_is_rejected(tmp_path):
     for alg in ("RS256", "es256", "ecdsa-p256", "", None, 256, True):
         with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, _body(alg=alg))
+            issue_cert(_body(alg=alg, key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
         assert caught.value.status == 400
         assert caught.value.error == "unsupported_alg"
 
@@ -487,7 +486,7 @@ def test_tamper_fails(tmp_path):
     raise AssertionError("tampered cert verified")
 
 
-def _public_key_from_job(job: bytes, pubkey: str, expiry: int):
+def _public_key_from_job(job: bytes, pubkey: str, expiry: int, alg_name: str = "ES384"):
     decoded = decode_job(Path("job"), job)
     assert decoded.expires_at == expiry + DEFAULT_REFRESH_GRACE
     item = decoded.document["rrsets"][0]
@@ -497,6 +496,5 @@ def _public_key_from_job(job: bytes, pubkey: str, expiry: int):
     wire = base64.b64decode(item["wire"][0])
     rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
     strings = [part.decode("ascii") for part in rdata.strings]
-    assert strings == [ISSUER_ALG.name, strings[1]]
-    assert strings[0] == "ES384"
+    assert strings[0] == alg_name
     return load_der_public_key(base64.b64decode(strings[1], validate=True))

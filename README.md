@@ -2,9 +2,7 @@
 
 A client sends a small JSON document.
 
-The issuer adds its own fields, signs the document with a new key, and returns JSON `{"cert": <signed cert>, "key": <PKCS8 private key>}`. `key` is not part of the cert. The app uses it once, to sign the ack, then discards it. The issuer does not store it.
-
-The public half of the key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
+The app generates the key. The issuer receives only the public half, assigns the cert fields, and returns that cert with no signature. The app signs it. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
 
 When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `REFRESH_GRACE` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
 
@@ -25,7 +23,8 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | Field | Required | What happens |
 | --- | --- | --- |
 | `payload` | yes | The client's data. Copied into the cert unchanged, apart from the checks below. |
-| `alg` | no | The client key's algorithm. Absent, `ES384`, or `ES256` is accepted. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
+| `alg` | no | Algorithm of `key`. Absent means `ES384`. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
+| `key` | yes | Standard base64 of the SPKI DER for the key the app generated. The curve must match `alg`. Not copied into the cert. The TXT published after ack is this public key. |
 | `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
 | `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
 
@@ -109,28 +108,23 @@ JSON: `{"error": "...", "message": "..."}`
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
 
-The issue response is not the cert alone:
-
-```json
-{"cert": { "...": "the signed cert" }, "key": "<base64 PKCS8 DER>"}
-```
-
-`key` is standard base64 of the PKCS8 private key for `cert.pubkey`. It is outside the signed object. The TXT is not in DNS yet.
+The HTTP body is the cert. It has no `sig`. The app adds `sig`, standard base64 of raw `r || s` over the JCS of the cert with `sig` left out, using the key whose public half it sent. The TXT is not in DNS yet.
 
 ### Ack
 
 `POST /v1/certs/ack`
 
-The app posts the signed cert back, signed with that private key. This proves the app holds the key. The body is:
+The app posts the signed cert back. Authentication is the same as refresh and revoke: a single-use key published under `payload.domain`, checked with the DNSSEC walk. The body is:
 
 | Field | Required | What it is |
 | --- | --- | --- |
-| `cert` | yes | The signed cert just issued or refreshed, including `sig`. |
-| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. The key is the cert's own ES384 key, the one in `key`. |
+| `cert` | yes | The cert from issue or refresh, plus `sig` from the app's key. |
+| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. The first label is a 4×8 id. |
+| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. The algorithm is the one in that key's TXT, `ES256` or `ES384`. |
 
-There is no `pubkey` field and no `lifetime`. Clients must not follow a redirect. This service does not send one.
+There is no `lifetime` and no request id. Clients must not follow a redirect. This service does not send one.
 
-The issuer publishes a key only when its `<4x8>` id is on the pending list it wrote at issue time. The TXT bytes are the ones it stored then, not bytes from the request. It also checks that `cert.sig` matches that stored public key. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, the TXT is queued, and the pending job is dropped. A repeat ack for a key that is already published is the same 200 and does not publish a second copy.
+The issuer publishes a key only when its `<4x8>` id is on the pending list it wrote at issue time. The TXT bytes are the ones it stored then, not bytes from the request. It checks that the cert is the one it returned and that `cert.sig` matches the stored public key. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, the TXT is queued, and the pending job is dropped. A repeat ack for a key that is already published is the same 200 and does not publish a second copy.
 
 The deadline is one hour from issue. It is fixed in code, not a config option. After that the ack is HTTP 400 `ack_late` and the pending entry is removed. Entries older than an hour are also removed when another cert is issued, so the list empties itself. The list is files under `/opt/data/pending`, one per key id, so a restart still has the certs that have not been acked and have not gone past the hour.
 
@@ -205,7 +199,7 @@ The decoded bytes are raw `r || s`. `r` is 48 bytes. `s` is 48 bytes. Both are b
 
 That is the JWS ES384 encoding (RFC 7518). It is not DER.
 
-The issuer curve is P-384. The hash is SHA-384. That is fixed. A phone-held client key may still be P-256.
+The published key and `cert.sig` use `alg` from the request. Absent `alg` means ES384, P-384, SHA-384. `ES256` is P-256, SHA-256.
 
 ## DNS record
 

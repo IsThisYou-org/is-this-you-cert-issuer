@@ -4,7 +4,7 @@ import pytest
 
 from cert_issuer.domain import DomainError, check_domain
 from cert_issuer.issue import IssueError, issue_cert
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -21,7 +21,7 @@ def test_emoji_labels_are_accepted():
 
 def test_mixed_case_ace_is_accepted(tmp_path):
     check_domain("xn--Bcher-kva")
-    cert, _job = issue_cert(
+    cert, _job = issued(
         {"payload": claim(now=_NOW, domain="xn--Bcher-kva")},
         settings(tmp_path),
         now=_NOW,

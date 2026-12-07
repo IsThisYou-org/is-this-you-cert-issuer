@@ -4,13 +4,12 @@ import base64
 import json
 
 from cert_issuer.config import DEFAULT_REFRESH_GRACE
-from cert_issuer.issue import issue_cert
 from cert_issuer.spool import MAGIC, decode_job, encode_job, pending, submit
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 
 def test_magic_and_compact_sorted_json(tmp_path):
-    _cert, job = issue_cert(
+    _cert, job = issued(
         {
             "lifetime": 15,
             "payload": claim(now=1_700_000_000)

@@ -13,20 +13,20 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat,
 
 from cert_issuer.app import create_app
 from cert_issuer.despool import run_once
-from cert_issuer.issue import IssueError, full_key_name, issue_cert, revoke_cert
+from cert_issuer.issue import IssueError, full_key_name, revoke_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
 
 def test_revoke_queues_the_expiry_delete(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert({"lifetime": 90, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"lifetime": 90, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
     user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
@@ -58,7 +58,7 @@ def test_revoke_queues_the_expiry_delete(tmp_path):
 
 def test_revoke_of_a_missing_key_is_refused(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     path = submit(cfg.spool_dir, job)
     before = path.read_bytes()
     user = ec.generate_private_key(ec.SECP256R1())
@@ -78,11 +78,11 @@ def test_revoke_of_a_missing_key_is_refused(tmp_path):
 
 def test_revoke_http_is_not_a_redirect(tmp_path):
     cfg = settings(tmp_path)
-    issued = 4_000_000_000 - 10_000
-    cert, job = issue_cert({"payload": claim(now=issued, until=4_000_000_000)}, cfg, now=issued, lookup=signed_ds)
+    issued_at = 4_000_000_000 - 10_000
+    cert, job = issued({"payload": claim(now=issued_at, until=4_000_000_000)}, cfg, now=issued_at, lookup=signed_ds)
     submit(cfg.spool_dir, job)
     user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", issued)
+    user_name = generate("user.example", issued_at)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
     def lookup(name, rrtype):

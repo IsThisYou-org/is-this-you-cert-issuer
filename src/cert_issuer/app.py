@@ -13,15 +13,7 @@ import dns.rdatatype
 from flask import Flask, jsonify, request
 
 from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.issue import (
-    IssueError,
-    ack_cert,
-    hold_for_ack,
-    issue_unpublished,
-    refresh_unpublished,
-    revoke_cert,
-    revoke_pending,
-)
+from cert_issuer.issue import IssueError, ack_cert, hold_for_ack, issue_cert, refresh_cert, revoke_cert, revoke_pending
 from dnssec_validator import DohClient
 
 log = logging.getLogger("cert_issuer")
@@ -58,7 +50,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         if failed is not None:
             return failed
         try:
-            cert, job, holding = issue_unpublished(body, settings, lookup=resolve)
+            cert, job = issue_cert(body, settings, lookup=resolve)
             hold_for_ack(settings, cert, job)
         except IssueError as exc:
             log.info("cert refused error=%s", exc.error)
@@ -67,7 +59,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             log.info("cert refused error=bad_request")
             return jsonify(error="bad_request", message=str(exc)), 400
         log.info("cert issued pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
-        return jsonify(cert=cert, key=holding), 201
+        return jsonify(cert), 201
 
     @app.post("/v1/certs/refresh")
     def refresh():
@@ -76,7 +68,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         if failed is not None:
             return failed
         try:
-            cert, job, holding = refresh_unpublished(body, settings, lookup=resolve)
+            cert, job = refresh_cert(body, settings, lookup=resolve)
             hold_for_ack(settings, cert, job)
         except IssueError as exc:
             log.info("refresh refused error=%s", exc.error)
@@ -85,7 +77,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             log.info("refresh refused error=bad_request")
             return jsonify(error="bad_request", message=str(exc)), 400
         log.info("cert refreshed pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
-        return jsonify(cert=cert, key=holding), 201
+        return jsonify(cert), 201
 
     @app.post("/v1/certs/ack")
     def acknowledge():
@@ -94,7 +86,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         if failed is not None:
             return failed
         try:
-            result = ack_cert(body, settings)
+            result = ack_cert(body, settings, lookup=resolve)
         except IssueError as exc:
             log.info("ack refused error=%s", exc.error)
             return jsonify(error=exc.error, message=exc.message), exc.status

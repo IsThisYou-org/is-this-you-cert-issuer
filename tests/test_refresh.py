@@ -17,7 +17,6 @@ from cert_issuer.issue import (
     IssueError,
     expired_key_name,
     full_key_name,
-    issue_cert,
     refresh_cert,
     revoke_cert,
 )
@@ -26,14 +25,14 @@ from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import app_key, claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
 
 def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert(
+    cert, job = issued(
         {
             "api": "shop",
             "lifetime": 90,
@@ -58,7 +57,8 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
             return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
-    body = {"cert": cert, "pubkey": user_name, "lifetime": 30}
+    _private, spki, _alg = app_key()
+    body = {"cert": cert, "pubkey": user_name, "lifetime": 30, "key": spki}
     body["sig"] = _sign(user, ALGORITHMS["ES256"], body)
     refreshed, new_job = refresh_cert(body, cfg, now=_NOW + 10, lookup=lookup)
 
@@ -82,7 +82,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
 
 def test_refresh_before_expiry_reads_the_live_name(tmp_path):
     cfg = settings(tmp_path, refresh_grace=80)
-    cert, job = issue_cert({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     seen = []
@@ -101,7 +101,7 @@ def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
     grace = 80
     cfg = settings(tmp_path, refresh_grace=grace, default_lifetime=30)
     until = _NOW + 200
-    cert, job = issue_cert(
+    cert, job = issued(
         {
             "lifetime": 40,
             "payload": claim(now=_NOW, until=until)
@@ -134,7 +134,7 @@ def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
 
 def test_refresh_of_an_expired_cert_ignores_the_live_name(tmp_path):
     cfg = settings(tmp_path, refresh_grace=80)
-    cert, job = issue_cert({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     live = full_key_name(cert["pubkey"], cert["issuer"])
@@ -152,7 +152,7 @@ def test_refresh_of_an_expired_cert_ignores_the_live_name(tmp_path):
 def test_refresh_after_grace_is_refused(tmp_path):
     grace = 50
     cfg = settings(tmp_path, refresh_grace=grace)
-    cert, _job = issue_cert(
+    cert, _job = issued(
         {
             "lifetime": 40,
             "payload": claim(now=_NOW, until=_NOW + 10_000)
@@ -181,7 +181,7 @@ def test_refresh_after_grace_is_refused(tmp_path):
 def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
     grace = 100
     cfg = settings(tmp_path, refresh_grace=grace)
-    cert, job = issue_cert(
+    cert, job = issued(
         {
             "lifetime": 40,
             "payload": claim(now=_NOW, until=_NOW + 10_000)
@@ -195,7 +195,7 @@ def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
     user_name = generate("user.example", _NOW)
     seen = []
     result = revoke_cert(
-        _request(user, user_name, cert),
+        _request(user, user_name, cert, new_key=False),
         cfg,
         lookup=_asking(seen, cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
         now=cert["expiry"] - 5,
@@ -225,7 +225,7 @@ def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
 def test_revoke_during_grace_reads_the_expired_name(tmp_path):
     grace = 100
     cfg = settings(tmp_path, refresh_grace=grace)
-    cert, job = issue_cert(
+    cert, job = issued(
         {
             "lifetime": 40,
             "payload": claim(now=_NOW, until=_NOW + 10_000)
@@ -246,7 +246,7 @@ def test_revoke_during_grace_reads_the_expired_name(tmp_path):
     seen = []
     expired = expired_key_name(cert["pubkey"], cert["issuer"])
     result = revoke_cert(
-        _request(user, user_name, cert),
+        _request(user, user_name, cert, new_key=False),
         cfg,
         lookup=_asking(seen, cert, job, user, user_name, expired),
         now=cert["expiry"] + 1,
@@ -260,7 +260,7 @@ def test_revoke_during_grace_reads_the_expired_name(tmp_path):
 
 def test_refresh_after_until_is_refused(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert(
+    cert, job = issued(
         {"payload": claim(now=_NOW, until=_NOW + 100)},
         cfg,
         now=_NOW,
@@ -277,7 +277,7 @@ def test_refresh_after_until_is_refused(tmp_path):
 
 def test_bad_user_signature_and_missing_user_key(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     domain = cert["payload"]["domain"]
@@ -338,18 +338,18 @@ def test_a_cert_from_somewhere_else_is_refused(tmp_path):
 
 def test_refresh_http_is_not_a_redirect(tmp_path):
     cfg = settings(tmp_path)
-    issued = 4_000_000_000 - 10_000
-    cert, job = issue_cert(
+    issued_at = 4_000_000_000 - 10_000
+    cert, job = issued(
         {
             "api": "shop",
-            "payload": claim(now=issued, until=4_000_000_000)
+            "payload": claim(now=issued_at, until=4_000_000_000)
         },
         cfg,
-        now=issued,
+        now=issued_at,
         lookup=signed_ds,
     )
     user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", issued)
+    user_name = generate("user.example", issued_at)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
     domain = cert["payload"]["domain"]
 
@@ -368,9 +368,10 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert response.status_code == 201
     assert response.headers.get("Location") is None
     body = response.get_json()
-    assert body["cert"]["api"] == "api"
-    assert body["cert"]["payload"]["domain"] == domain
-    assert body["key"]
+    assert body["api"] == "api"
+    assert body["payload"]["domain"] == domain
+    assert "sig" not in body
+    assert "key" not in body
     assert pending(cfg.spool_dir) == []
 
     slash = client.post("/v1/certs/refresh/", json={})
@@ -378,8 +379,11 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert slash.status_code == 400
 
 
-def _request(user, user_name, cert, lifetime=None):
+def _request(user, user_name, cert, lifetime=None, new_key=True):
     body = {"cert": cert, "pubkey": user_name}
+    if new_key:
+        _private, spki, _alg = app_key()
+        body["key"] = spki
     if lifetime is not None:
         body["lifetime"] = lifetime
     body["sig"] = _sign(user, ALGORITHMS["ES256"], {key: value for key, value in body.items() if key != "sig"})

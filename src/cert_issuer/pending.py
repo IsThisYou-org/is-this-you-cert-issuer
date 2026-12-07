@@ -27,6 +27,7 @@ class PendingRecord:
     acked: bool
     job: bytes | None
     spki: bytes
+    cert: dict
 
 
 class PendingStore:
@@ -35,7 +36,7 @@ class PendingStore:
     def __init__(self, directory) -> None:
         self.directory = directory
 
-    def add(self, key_id: str, issued_at: int, job: bytes, spki: bytes, now: int) -> None:
+    def add(self, key_id: str, issued_at: int, job: bytes, spki: bytes, now: int, cert: dict | None = None) -> None:
         self.sweep(now)
         path = self._path(key_id)
         if path.exists():
@@ -44,6 +45,7 @@ class PendingStore:
             path,
             {
                 "acked": False,
+                "cert": cert or {},
                 "id": key_id,
                 "issued_at": int(issued_at),
                 "job": _b64(job),
@@ -65,6 +67,7 @@ class PendingStore:
             self._path(key_id),
             {
                 "acked": True,
+                "cert": record.cert,
                 "id": record.key_id,
                 "issued_at": record.issued_at,
                 "job": None,
@@ -119,6 +122,7 @@ def _read(path) -> PendingRecord:
             acked=bool(payload["acked"]),
             job=None if job is None else base64.b64decode(job, validate=True),
             spki=base64.b64decode(payload["spki"], validate=True),
+            cert=payload.get("cert") if isinstance(payload.get("cert"), dict) else {},
         )
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("pending file is incomplete") from exc

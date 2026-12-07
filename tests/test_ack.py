@@ -1,59 +1,65 @@
-"""The key TXT is published only after the app acks with the cert's key."""
+"""The key TXT is published only after an ack signed by a domain key."""
 
 import base64
 import json
+from pathlib import Path
 
+import dns.rdataclass
+import dns.rdata
+import dns.rdatatype
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.serialization import load_der_private_key
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from cert_issuer.app import create_app
 from cert_issuer.issue import IssueError, ack_cert, full_key_name
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.pending import ACK_WINDOW, PendingStore
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG
-from cert_issuer.spool import pending
+from cert_issuer.record import ALGORITHMS
+from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import app_key, claim, issued, settings, sign_cert, signed_ds
 
 _NOW = 1_700_000_000
 
 
 def test_ack_in_time_publishes_and_repeat_is_harmless(tmp_path):
     cfg = settings(tmp_path)
-    client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    issued = client.post("/v1/certs", json={"lifetime": 90, "payload": _payload()}).get_json()
-    cert, key = issued["cert"], issued["key"]
+    user, user_name, lookup = _domain_key()
+    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    private, spki, alg = app_key()
+    issued_body = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    assert "sig" not in issued_body
+    assert "key" not in issued_body
     assert pending(cfg.spool_dir) == []
-    assert PendingStore(cfg.pending_dir).get(cert["pubkey"].split(".", 1)[0]) is not None
+    signed = sign_cert(private, alg, issued_body)
 
-    first = client.post("/v1/certs/ack", json=_ack(cert, key))
+    first = client.post("/v1/certs/ack", json=_proof(user, user_name, signed))
     assert first.status_code == 200
     assert first.headers.get("Location") is None
-    assert first.get_json() == {"pubkey": cert["pubkey"]}
+    assert first.get_json() == {"pubkey": signed["pubkey"]}
     assert len(pending(cfg.spool_dir)) == 1
-    record = PendingStore(cfg.pending_dir).get(cert["pubkey"].split(".", 1)[0])
-    assert record is not None and record.acked and record.job is None
 
-    again = client.post("/v1/certs/ack", json=_ack(cert, key))
+    again = client.post("/v1/certs/ack", json=_proof(user, user_name, signed))
     assert again.status_code == 200
-    assert again.get_json()["pubkey"] == cert["pubkey"]
+    assert again.get_json()["pubkey"] == signed["pubkey"]
     assert len(pending(cfg.spool_dir)) == 1
 
 
 def test_late_ack_is_rejected_and_dropped(tmp_path):
     cfg = settings(tmp_path)
     client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    issued = client.post("/v1/certs", json={"payload": _payload()}).get_json()
-    cert, key = issued["cert"], issued["key"]
+    _private, spki, _alg = app_key()
+    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
     path = cfg.pending_dir / cert["pubkey"].split(".", 1)[0]
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["issued_at"] = _NOW - ACK_WINDOW - 1
     path.write_text(json.dumps(stored), encoding="utf-8")
 
-    late = client.post("/v1/certs/ack", json=_ack(cert, key))
+    user = ec.generate_private_key(ec.SECP256R1())
+    late = client.post("/v1/certs/ack", json=_proof(user, generate("user.example", _NOW), cert))
     assert late.status_code == 400
     assert late.get_json()["error"] == "ack_late"
     assert not path.exists()
@@ -62,68 +68,60 @@ def test_late_ack_is_rejected_and_dropped(tmp_path):
 
 def test_unknown_key_and_bad_signature(tmp_path):
     cfg = settings(tmp_path)
-    client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    unknown = client.post("/v1/certs/ack", json={"cert": {"pubkey": "nope", "sig": "AA"}, "sig": "AA"})
+    user, user_name, lookup = _domain_key()
+    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    other = generate("iss1.example.com", _NOW)
+    unknown = client.post(
+        "/v1/certs/ack",
+        json=_proof(user, user_name, {
+            "pubkey": f"{other}.iss1",
+            "payload": _payload(),
+            "sig": "AA"
+        }),
+    )
     assert unknown.status_code == 400
-    assert unknown.get_json()["error"] == "not_our_cert"
+    assert unknown.get_json()["error"] == "ack_unknown"
 
-    issued = client.post("/v1/certs", json={"payload": _payload()}).get_json()
-    body = _ack(issued["cert"], issued["key"])
-    body["sig"] = "A" * 128
+    private, spki, alg = app_key()
+    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    signed = sign_cert(private, alg, cert)
+    body = _proof(user, user_name, signed)
+    body["sig"] = "A" * 88
     bad = client.post("/v1/certs/ack", json=body)
     assert bad.status_code == 400
     assert bad.get_json()["error"] == "bad_signature"
     assert pending(cfg.spool_dir) == []
-    assert (cfg.pending_dir / issued["cert"]["pubkey"].split(".", 1)[0]).is_file()
-
-    other = generate("iss1.example.com", _NOW)
-    missing = client.post(
-        "/v1/certs/ack",
-        json=_ack({
-            "pubkey": f"{other}.iss1",
-            "issuer": "example.com",
-            "sig": "AA"
-        }, issued["key"]),
-    )
-    assert missing.status_code == 400
-    assert missing.get_json()["error"] == "ack_unknown"
+    assert (cfg.pending_dir / cert["pubkey"].split(".", 1)[0]).is_file()
 
 
 def test_revoke_while_pending_drops_the_entry(tmp_path):
     cfg = settings(tmp_path)
-    user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", _NOW)
-
-    def lookup(name, rrtype):
-        if rrtype == "DS":
-            return signed_ds(name, rrtype)
-        if name == f"{user_name}.signed.example" and rrtype == "TXT":
-            return [["ES256", _user_spki(user)]]
-        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
-
+    user, user_name, lookup = _domain_key()
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    issued = client.post("/v1/certs", json={"payload": _payload()}).get_json()
-    cert = issued["cert"]
-    revoked = client.post("/v1/certs/revoke", json=_user_request(user, user_name, cert))
+    _private, spki, _alg = app_key()
+    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    revoked = client.post("/v1/certs/revoke", json=_proof(user, user_name, cert))
     assert revoked.status_code == 200
     assert revoked.get_json() == {"pubkey": cert["pubkey"]}
     assert not (cfg.pending_dir / cert["pubkey"].split(".", 1)[0]).exists()
     assert pending(cfg.spool_dir) == []
 
-    later = client.post("/v1/certs/ack", json=_ack(cert, issued["key"]))
+    later = client.post("/v1/certs/ack", json=_proof(user, user_name, cert))
     assert later.status_code == 400
     assert later.get_json()["error"] == "ack_unknown"
 
 
 def test_pending_list_survives_a_new_process(tmp_path):
     cfg = settings(tmp_path)
-    first = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    issued = first.post("/v1/certs", json={"payload": _payload()}).get_json()
-    label = issued["cert"]["pubkey"].split(".", 1)[0]
+    user, user_name, lookup = _domain_key()
+    first = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    private, spki, alg = app_key()
+    cert = first.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    label = cert["pubkey"].split(".", 1)[0]
     assert PendingStore(cfg.pending_dir).get(label) is not None
 
-    second = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    acked = second.post("/v1/certs/ack", json=_ack(issued["cert"], issued["key"]))
+    second = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    acked = second.post("/v1/certs/ack", json=_proof(user, user_name, sign_cert(private, alg, cert)))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == 1
     assert PendingStore(cfg.pending_dir).get(label).acked
@@ -142,23 +140,25 @@ def test_sweep_drops_an_expired_entry(tmp_path):
 def test_ack_library_clock_rejects_a_late_request(tmp_path):
     cfg = settings(tmp_path)
     client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    issued = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    _private, spki, _alg = app_key()
+    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    user = ec.generate_private_key(ec.SECP256R1())
     with pytest.raises(IssueError) as caught:
-        ack_cert(_ack(issued["cert"], issued["key"]), cfg, now=int(issued["cert"]["start"]) + ACK_WINDOW + 1)
+        ack_cert(
+            _proof(user, generate("user.example", _NOW), cert),
+            cfg,
+            lookup=signed_ds,
+            now=int(cert["start"]) + ACK_WINDOW + 1,
+        )
     assert caught.value.error == "ack_late"
 
 
 def test_refresh_key_waits_for_its_own_ack(tmp_path):
     import time
-    from pathlib import Path
-
-    from cert_issuer.issue import issue_cert
-    from cert_issuer.record import public_key_txt
-    from cert_issuer.spool import decode_job, submit
 
     cfg = settings(tmp_path)
     issued_at = int(time.time())
-    cert, job = issue_cert(
+    cert, job = issued(
         {
             "lifetime": 90,
             "payload": claim(now=issued_at, until=4_000_000_000)
@@ -168,30 +168,20 @@ def test_refresh_key_waits_for_its_own_ack(tmp_path):
         lookup=signed_ds,
     )
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", _NOW)
-    issuer_key = _public_from_job(job)
-
-    def lookup(name, rrtype):
-        if rrtype == "DS":
-            return signed_ds(name, rrtype)
-        if name == full_key_name(cert["pubkey"], cert["issuer"]):
-            return [[part.decode("ascii") for part in public_key_txt(issuer_key).strings]]
-        if name == f"{user_name}.{cert['payload']['domain']}":
-            return [["ES256", _user_spki(user)]]
-        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
-
+    user, user_name, lookup = _domain_key(cert, job)
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
     before = len(pending(cfg.spool_dir))
-    refreshed = client.post("/v1/certs/refresh", json=_user_request(user, user_name, cert, lifetime=30))
+    private, spki, alg = app_key()
+    refreshed = client.post("/v1/certs/refresh", json=_proof(user, user_name, cert, key=spki, lifetime=30))
     assert refreshed.status_code == 201
     body = refreshed.get_json()
-    assert body["cert"]["pubkey"] != cert["pubkey"]
+    assert body["pubkey"] != cert["pubkey"]
+    assert "sig" not in body
     assert len(pending(cfg.spool_dir)) == before
-    acked = client.post("/v1/certs/ack", json=_ack(body["cert"], body["key"]))
+    acked = client.post("/v1/certs/ack", json=_proof(user, user_name, sign_cert(private, alg, body)))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == before + 1
-    key_id = body["cert"]["pubkey"].split(".", 1)[0]
+    key_id = body["pubkey"].split(".", 1)[0]
     names = [decode_job(Path("job"), path.read_bytes()).document["live_name"] for path in pending(cfg.spool_dir)]
     assert any(name.startswith(key_id) for name in names)
 
@@ -200,47 +190,50 @@ def _payload():
     return claim(now=_NOW, until=4_000_000_000)
 
 
-def _ack(cert, key_b64):
-    private = load_der_private_key(base64.b64decode(key_b64), password=None)
-    body = {"cert": cert}
-    body["sig"] = _sign(private, ISSUER_ALG, body)
-    return body
+def _domain_key(cert=None, job=None):
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    domain = "signed.example"
+    issuer_rows = None
+    issuer_name = None
+    if cert is not None and job is not None:
+        item = decode_job(Path("job"), job).document["rrsets"][0]
+        wire = base64.b64decode(item["wire"][0])
+        rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
+        issuer_rows = [part.decode("ascii") for part in rdata.strings]
+        issuer_name = full_key_name(cert["pubkey"], cert["issuer"])
+
+    def lookup(name, rrtype):
+        if rrtype == "DS":
+            return signed_ds(name, rrtype)
+        if name == f"{user_name}.{domain}" and rrtype == "TXT":
+            return [["ES256", _user_spki(user)]]
+        if issuer_name is not None and name == issuer_name and rrtype == "TXT":
+            return [issuer_rows]
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    return user, user_name, lookup
 
 
-def _user_request(user, user_name, cert, lifetime=None):
+def _proof(user, user_name, cert, key=None, lifetime=None):
     body = {"cert": cert, "pubkey": user_name}
+    if key is not None:
+        body["key"] = key
     if lifetime is not None:
         body["lifetime"] = lifetime
-    body["sig"] = _sign(user, ALGORITHMS["ES256"], body)
+    body["sig"] = _sign(user, body)
     return body
 
 
-def _sign(private_key, alg, obj) -> str:
-    der_sig = private_key.sign(canonicalize(obj), ec.ECDSA(alg.hash()))
+def _sign(private_key, obj) -> str:
+    alg = ALGORITHMS["ES256"]
+    covered = {key: value for key, value in obj.items() if key != "sig"}
+    der_sig = private_key.sign(canonicalize(covered), ec.ECDSA(alg.hash()))
     part_r, part_s = decode_dss_signature(der_sig)
     raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
     return base64.b64encode(raw).decode("ascii")
 
 
 def _user_spki(private_key) -> str:
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
     der = private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     return base64.b64encode(der).decode("ascii")
-
-
-def _public_from_job(job):
-    from pathlib import Path
-
-    import dns.rdataclass
-    import dns.rdata
-    import dns.rdatatype
-    from cryptography.hazmat.primitives.serialization import load_der_public_key
-
-    from cert_issuer.spool import decode_job
-
-    item = decode_job(Path("job"), job).document["rrsets"][0]
-    wire = base64.b64decode(item["wire"][0])
-    rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
-    strings = [part.decode("ascii") for part in rdata.strings]
-    return load_der_public_key(base64.b64decode(strings[1], validate=True))
