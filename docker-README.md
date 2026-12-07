@@ -22,8 +22,12 @@ HTTP is port 8080. Put TLS in front.
 ```
 curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -H 'content-type: application/json' \
-  -d '{"lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}'
+  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
+
+`payload.domain` must be ASCII punycode and have a DNSSEC-signed DS. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
+
+Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for at least `MAX_LIFETIME` seconds.
 
 ## Record
 
@@ -50,6 +54,7 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `SYSLOG_SERVER` | unset. Host to send syslog to. |
 | `NOTIFY` | unset. Secondaries to notify. Each may also AXFR/IXFR. |
 | `ALLOW_TRANSFER` | unset. Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+| `DOH_API` | `https://api.isthisyou.org`. JSON DoH base URL for the DS lookup. |
 
 If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 

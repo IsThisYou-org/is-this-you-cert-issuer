@@ -5,19 +5,18 @@ import json
 
 from cert_issuer.issue import issue_cert
 from cert_issuer.spool import MAGIC, decode_job, encode_job, pending, submit
-from tests.helpers import settings
+from tests.helpers import claim, settings, signed_ds
 
 
 def test_magic_and_compact_sorted_json(tmp_path):
     _cert, job = issue_cert(
         {
             "lifetime": 15,
-            "payload": {
-                "cert:": ["age"],
-            },
+            "payload": claim(now=1_700_000_000)
         },
         settings(tmp_path),
         now=1_700_000_000,
+        lookup=signed_ds,
     )
     assert job.startswith(MAGIC)
     payload = json.loads(job[len(MAGIC):])

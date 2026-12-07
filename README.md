@@ -24,42 +24,45 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 
 | Field | Required | What happens |
 | --- | --- | --- |
-| `payload` | no | The client's data. Copied into the cert unchanged. |
+| `payload` | yes | The client's data. Copied into the cert unchanged, apart from the checks below. |
 | `alg` | no | The client key's algorithm. Absent, `ES384`, or `ES256` is accepted. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
 | `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
 | `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
 
-`payload.until` is the contract end, if the client sends one. The issuer does not change that value.
+`payload` must include `domain`, `until`, and `cert`.
 
-If it is present, two rules apply.
+`payload.domain` is the domain the cert is issued to. It must be ASCII punycode, not raw UTF-8. Labels are letters, digits, and hyphens, 1 to 63 characters, and the whole name is at most 253 characters. A trailing dot is rejected. The dot is not treated as a relative or absolute marker.
 
-* The requested `lifetime` (or the 90-day default) must be at least one week, 604800 seconds. That number is fixed. Shorter is HTTP 400, error `lifetime_too_short_for_contract`.
-* `expiry` is then the earlier of `start` plus `lifetime` and `payload.until`. A final cert may therefore be shorter than a week. If `payload.until` is not after `start`, the answer is HTTP 400, error `contract_expired`.
+The name is decoded with IDNA2008 (`idna.decode`). If that rejects it, Python's builtin IDNA codec is used (`name.encode("utf-8").decode("idna")`). Emoji names such as `xn--qei` (heart) and `xn--e28h` (grinning face) take that second path. The decoded name is encoded back the same way (`idna.encode`, then `text.encode("idna")`). The result must match the submitted name, ignoring case, so `xn--Bcher-kva` is accepted and kept as sent. If it does not match, the error is HTTP 400 `bad_domain` and the message says the name is not in canonical form. `xn--qei9934e` (heart plus U+FE0F) is rejected that way. A name that does not decode is also `bad_domain`.
 
-If `payload.until` is absent, there is no one-week rule. A single-use cert can be short, down to `MIN_LIFETIME`.
+The issuer then looks up a DS record for that name on the JSON DoH API (`DOH_API`, default `https://api.isthisyou.org`). The query is `GET {DOH_API}?name={domain}&type=DS&do=1`, with no `servers` parameter, so ICANN and Handshake names both use that API's resolver. A secure answer has `AD` set and at least one DS in the answer. Anything else that is a DNS reply (no DS, or `AD` clear) is HTTP 400 `domain_not_signed`. A timeout or an upstream failure is HTTP 503 `lookup_unavailable`. That is not a rejection of the domain.
 
-Usual fields inside `payload`:
+`payload.until` is the contract end, Unix seconds, a whole number, and it must be after `start`. The issuer does not change that value. If it is not after `start`, the answer is HTTP 400 `contract_expired`. `expiry` is `start` plus `lifetime`, and not after `payload.until`. A cert may be shorter than the requested lifetime when the contract end is sooner. Only `MIN_LIFETIME` and `MAX_LIFETIME` bound the requested lifetime.
 
-| Field | What it means |
-| --- | --- |
-| `cert:` | Types the cert authorises. Example: `["age"]`. |
-| `permit:` | Domains the cert may be sent to. The `permit:` list controls whether a challenge may name a different API endpoint. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
-| `req:` | Challenge material. |
-| `until` | Contract end, Unix seconds. Plain client data. |
+Fields inside `payload`:
 
-`cert:` and `permit:` must be a list.
+| Field | Required | What it means |
+| --- | --- | --- |
+| `domain` | yes | Domain the cert is issued to. ASCII punycode. See above. |
+| `until` | yes | Contract end, Unix seconds. Must be after `start`. |
+| `cert` | yes | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. |
+| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
+| `color` | no | Display only. The spelling is `color`. Copied unchanged. |
+| `label` | no | Display only. Copied unchanged. |
+
+`cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `cert` must list at least one type. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
 
 ```json
-{"alg":"ES256","lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}
+{"alg":"ES256","lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
 ```
 
-In this age example, `permit: ["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
+In this age example, `permit` `["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
 
-The cert's own `api` is always allowed. `permit:` only adds extra endpoints.
+The cert's own `api` is always allowed. `permit` only adds extra endpoints.
 
-An issuer at `ebay-keys.com` with `permit: ["ebay.com"]` lets attestations go to `ebay.com`.
+An issuer at `ebay-keys.com` with `permit` `["ebay.com"]` lets attestations go to `ebay.com`.
 
-`permit:` entries match the endpoint's host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
+`permit` entries match the endpoint's host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
 
 ### Response
 
@@ -69,10 +72,10 @@ HTTP 201. JSON object.
 | --- | --- |
 | `pubkey` | `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`. |
 | `issuer` | Says who is issuing the cert. Mostly for users, and so sites can decide which issuers' certs they will accept. Maybe a website at that domain, otherwise RDAP for the registrant, or a TXT record at the zone apex. Nothing is mandatory. |
-| `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. The signed value is the one you sent, or `api` when you omitted it. |
+| `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. On issue, the signed value is the one you sent, or `api` when you omitted it. On refresh, it is the issuer's current `api`. |
 | `start` | Unix time, seconds. |
-| `expiry` | Unix time, seconds. `start` plus `lifetime`. |
-| `payload` | Your payload, unchanged. Omitted when you did not send one. |
+| `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until`. |
+| `payload` | Your payload, unchanged. `domain` and `until` are always present. |
 | `sig` | The signature. See below. |
 
 The TXT record shows up a moment later. The response is sent when the publish job is queued.
@@ -85,14 +88,58 @@ JSON: `{"error": "...", "message": "..."}`
 | --- | --- | --- |
 | 400 | `unsupported_alg` | `alg` is set and is not `ES256` or `ES384`. |
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
-| 400 | `lifetime_too_short_for_contract` | `payload.until` is set and `lifetime` is under one week. |
-| 400 | `contract_expired` | `payload.until` is present and is not after `start`. |
+| 400 | `missing_domain` | `payload.domain` is absent. |
+| 400 | `missing_until` | `payload.until` is absent. |
+| 400 | `missing_cert` | `payload.cert` is absent or empty. |
+| 400 | `bad_domain` | `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form. |
+| 400 | `domain_not_signed` | The DS lookup returned no DS, or the answer was not DNSSEC-validated (`AD` clear). |
+| 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
 | 400 | `trailing_dot` | `api` ends with a dot. |
-| 400 | `not_a_list` | `cert:` or `permit:` is present and is not a list of strings. |
-| 400 | `bad_request` | Bad JSON, an unknown top-level field, or `payload.until` is not a whole number. |
+| 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
+| 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
+| 400 | `cert_key_invalid` | The cert's key is not published as a DNSSEC-validated TXT. A key deleted at `expiry` cannot be refreshed. |
+| 400 | `user_key_not_signed` | The user's single-use key has no DNSSEC-validated TXT under `payload.domain`. |
+| 400 | `bad_signature` | The refresh signature does not verify under that key. |
+| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, or `payload.until` is not a whole number. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
+| 503 | `lookup_unavailable` | The DNSSEC lookup did not complete. The domain was not rejected. |
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
+
+### Refresh
+
+`POST /v1/certs/refresh`
+
+The app refreshes by posting straight to the `api` endpoint named in the cert it holds. Build the URL from that `api` (no dot is a label under `issuer`, a dot is a full host, and `https://` is implied) and add the path `/v1/certs/refresh`. For the default `api` label that is `https://api.example.com/v1/certs/refresh`.
+
+Clients must not follow an HTTP redirect. A redirect is a failed refresh. This service never answers a refresh with a redirect.
+
+The body is JSON:
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `cert` | yes | The old signed cert, including `sig`. |
+| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. The first label is a 4×8 id. Further labels are a server id under that domain. |
+| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. The algorithm is the one in the key's TXT, `ES256` or `ES384`. |
+| `lifetime` | no | Same min and max as issue. Omitted means the configured default. |
+
+There is no `reqid`. The cert's `pubkey` names it.
+
+The user's key is a TXT at `pubkey` + `.` + `payload.domain`, fetched through the same JSON DoH API with `type=TXT` and `do=1`. `AD` must be set. The TXT has the same two character-strings as an issuer key.
+
+The issuer checks, and keeps no record of the cert:
+
+1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key still published at the Key FQDN. That TXT must be a secure answer (`AD` set).
+2. The request signature validates under `payload.domain`, as above.
+3. `start` is before `payload.until`.
+
+It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until`. The old key stays until its own `expiry`. It is not deleted early.
+
+A refresh after `until` is HTTP 400 `contract_expired`.
+
+If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least the configured `MAX_LIFETIME` seconds. Certs already issued still name the old endpoint until they expire or are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
+
+`src/cert_issuer/client.py` is the reference POST. It does not follow redirects.
 
 ## Signed bytes
 
@@ -178,7 +225,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
 ```
 curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -H 'content-type: application/json' \
-  -d '{"lifetime":3600,"payload":{"cert:":["age"],"permit:":["*"]}}'
+  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
 
 Then:
@@ -202,6 +249,7 @@ You should see `"ES384"` and the base64 key.
 | `SYSLOG_STDOUT` | unset | `Y` prints logs on stdout. |
 | `NOTIFY` | unset | Secondaries to notify on each change. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
 | `ALLOW_TRANSFER` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+| `DOH_API` | `https://api.isthisyou.org` | Base URL of the JSON DoH API. DS and key lookups are `{DOH_API}?name=&type=&do=1`. |
 
 Separate list items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 
@@ -215,6 +263,8 @@ These are fixed in code:
 * Accepted client `alg` values `ES256` and `ES384`
 * TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 3600. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
 * Body limit 8192 bytes
+* JSON DoH timeout 10 seconds
+* Refresh path `/v1/certs/refresh`, and no HTTP redirect on that path
 
 Set `ISSUER` and `SERVER_ID` before real use. The defaults are only so the container can boot.
 

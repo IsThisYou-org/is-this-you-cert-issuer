@@ -12,6 +12,8 @@ RUN apk add --no-cache \
         py3-gunicorn \
         py3-dnspython \
         py3-cryptography \
+        py3-idna \
+        ca-certificates \
         knot \
         su-exec \
     && addgroup -S -g 1000 ity \

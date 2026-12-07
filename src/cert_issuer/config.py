@@ -7,6 +7,7 @@ algorithm, and the TXT TTL are fixed in code.
 from __future__ import annotations
 
 import os
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,9 @@ TSIG_ALGORITHM = "hmac-sha256"
 # Signed when a request omits api. A label under the issuer domain.
 DEFAULT_API = "api"
 
+# JSON DoH base URL. The lookup is ``{base}?name=&type=&do=1``.
+DEFAULT_DOH_API = "https://api.isthisyou.org"
+
 DATA_DIR = Path("/opt/data")
 RUN_DIR = Path("/run/knot")
 
@@ -60,6 +64,7 @@ class Settings:
     zone_dir: Path = DATA_DIR / "knot"
     notify: tuple[NotifyTarget, ...] = ()
     allow_transfer: tuple[str, ...] = ()
+    doh_api: str = DEFAULT_DOH_API
 
     @property
     def api(self) -> str:
@@ -108,12 +113,25 @@ class Settings:
             default_lifetime=default,
             notify=parse_notify(os.environ.get("NOTIFY", "")),
             allow_transfer=parse_allow_transfer(os.environ.get("ALLOW_TRANSFER", "")),
+            doh_api=_doh_api(_optional("DOH_API", DEFAULT_DOH_API)),
         )
 
 
 def _optional(name: str, default: str) -> str:
     raw = os.environ.get(name, "").strip()
     return default if raw == "" else raw
+
+
+def _doh_api(value: str) -> str:
+    """Base URL of the JSON DoH API. No query string. A trailing slash is dropped."""
+
+    text = value.strip().rstrip("/")
+    if text == "":
+        text = DEFAULT_DOH_API
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme not in ("http", "https") or parts.netloc == "" or parts.query or parts.fragment:
+        raise ConfigError("DOH_API must be an http or https base URL")
+    return text
 
 
 def _seconds(name: str, default: int) -> int:

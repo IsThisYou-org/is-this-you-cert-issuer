@@ -3,14 +3,14 @@
 from cert_issuer.issue import issue_cert
 from cert_issuer.spool import submit
 from cert_issuer.despool import run_once
-from tests.helpers import settings
+from tests.helpers import claim, settings, signed_ds
 
 _NOW = 1_700_000_000
 
 
 def test_add_then_delete(tmp_path):
     cfg = settings(tmp_path)
-    _cert, job = issue_cert({"lifetime": 10, "payload": {"cert:": ["age"]}}, cfg, now=_NOW)
+    _cert, job = issue_cert({"lifetime": 10, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
     calls = []
 
@@ -32,7 +32,7 @@ def test_add_then_delete(tmp_path):
 
 def test_failed_add_stays_queued(tmp_path):
     cfg = settings(tmp_path)
-    _cert, job = issue_cert({"lifetime": 5, "payload": {"req:": "x"}}, cfg, now=_NOW)
+    _cert, job = issue_cert({"lifetime": 5, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
 
     def send(_job, _action):

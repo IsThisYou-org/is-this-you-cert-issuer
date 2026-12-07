@@ -1,4 +1,4 @@
-"""HTTP API. One route signs a cert. One route reports health."""
+"""HTTP API. One route signs a cert, one refreshes it, one reports health."""
 
 from __future__ import annotations
 
@@ -12,20 +12,24 @@ import dns.rdatatype
 from flask import Flask, jsonify, request
 
 from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.issue import IssueError, issue_cert
+from cert_issuer.doh import fetch
+from cert_issuer.issue import IssueError, issue_cert, refresh_cert
 from cert_issuer.spool import submit
 
 log = logging.getLogger("cert_issuer")
 
 
-def create_app(settings: Settings | None = None, spool_dir: Path | None = None, check_dns=None) -> Flask:
+def create_app(settings: Settings | None = None, spool_dir: Path | None = None, check_dns=None, lookup=None) -> Flask:
     settings = settings or Settings.load()
     spool = spool_dir if spool_dir is not None else settings.spool_dir
     dns_ok = check_dns if check_dns is not None else (lambda: _soa_ok(settings))
+    resolve = lookup if lookup is not None else (lambda name, rrtype: fetch(settings.doh_api, name, rrtype))
 
     app = Flask("cert_issuer")
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
     app.config["settings"] = settings
+    # A refresh is sent straight to this path. A redirect is a failed refresh.
+    app.url_map.strict_slashes = False
 
     @app.get("/")
     def index():
@@ -41,16 +45,11 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
 
     @app.post("/v1/certs")
     def certs():
-        content_type = request.content_type or ""
-        if not content_type.startswith("application/json"):
-            return jsonify(error="bad_request", message="Content-Type must be application/json"), 400
-        if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
-            return jsonify(error="payload_too_large", message="request body is too large"), 413
-        body = request.get_json(silent=True)
-        if body is None:
-            return jsonify(error="bad_request", message="body is not JSON"), 400
+        body, failed = _json_body()
+        if failed is not None:
+            return failed
         try:
-            cert, job = issue_cert(body, settings)
+            cert, job = issue_cert(body, settings, lookup=resolve)
             submit(spool, job)
         except IssueError as exc:
             log.info("cert refused error=%s", exc.error)
@@ -60,6 +59,35 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return jsonify(error="bad_request", message=str(exc)), 400
         log.info("cert issued pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
         return jsonify(cert), 201
+
+    @app.post("/v1/certs/refresh")
+    def refresh():
+        # No redirect. Callers must not follow one, and this view does not send one.
+        body, failed = _json_body()
+        if failed is not None:
+            return failed
+        try:
+            cert, job = refresh_cert(body, settings, lookup=resolve)
+            submit(spool, job)
+        except IssueError as exc:
+            log.info("refresh refused error=%s", exc.error)
+            return jsonify(error=exc.error, message=exc.message), exc.status
+        except ValueError as exc:
+            log.info("refresh refused error=bad_request")
+            return jsonify(error="bad_request", message=str(exc)), 400
+        log.info("cert refreshed pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
+        return jsonify(cert), 201
+
+    def _json_body():
+        content_type = request.content_type or ""
+        if not content_type.startswith("application/json"):
+            return None, (jsonify(error="bad_request", message="Content-Type must be application/json"), 400)
+        if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
+            return None, (jsonify(error="payload_too_large", message="request body is too large"), 413)
+        body = request.get_json(silent=True)
+        if body is None:
+            return None, (jsonify(error="bad_request", message="body is not JSON"), 400)
+        return body, None
 
     @app.errorhandler(404)
     def not_found(_exc):
