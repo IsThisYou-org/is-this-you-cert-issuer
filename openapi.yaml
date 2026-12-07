@@ -242,8 +242,10 @@ paths:
         "201":
           description: |
             The new signed cert. `api` is the issuer's current
-            `api`. The old key is unchanged. The new key is published
-            only after `/v1/certs/ack`. This response is not a redirect.
+            `api`. The old key stays published until this cert is acked.
+            That ack is one update: it deletes the old name and the `exp-`
+            name, and adds this key. If the ack never arrives, the old cert
+            carries on. This response is not a redirect.
           content:
             application/json:
               schema:
@@ -318,7 +320,11 @@ paths:
         did not issue is `ack_unknown`. The pending files are kept on
         disk, so a restart can still publish a cert inside the hour.
 
-        The old key of a refresh is left as it is. Revoking a pending
+        Ack of a refresh deletes the old key and its `exp-` name in the
+        same update that adds the new TXT. The pending file records that
+        old `pubkey`. Until the ack, and if the ack never arrives, the old
+        key is left as it is. If it is already gone, only the new TXT is
+        published. Revoking a pending
         cert drops the entry and does not publish it.
       requestBody:
         required: true

@@ -142,6 +142,7 @@ def refresh_cert(
         until=until,
         settings=settings,
         start=start,
+        replaces=old["pubkey"],
     )
 
 
@@ -172,9 +173,16 @@ def revoke_cert(
 
 
 def hold_for_ack(settings: Settings, cert: dict, job: bytes) -> None:
-    """Remember this key id until the app acks."""
+    """Remember this key id until the app acks.
+
+    A refresh records the old cert's ``pubkey`` in ``replaces``. The old
+    key stays published until this entry is acked.
+    """
 
     label = str(cert["pubkey"]).split(".", 1)[0]
+    replaces = decode_job(Path("job"), job).document.get("replaces")
+    if not isinstance(replaces, str) or replaces == "":
+        replaces = None
     try:
         PendingStore(settings.pending_dir).add(
             label,
@@ -183,6 +191,7 @@ def hold_for_ack(settings: Settings, cert: dict, job: bytes) -> None:
             _spki_from_job(job),
             int(cert["start"]),
             cert=cert,
+            replaces=replaces,
         )
     except FileExistsError as exc:
         raise IssueError(500, "clock", "key id already pending") from exc
@@ -459,6 +468,7 @@ def _sign_new(
     until: int | None,
     settings: Settings,
     start: int,
+    replaces: str | None = None,
 ) -> tuple[dict, bytes]:
     """Sign one cert with a fresh ES384 key, then drop that private key."""
 
@@ -482,7 +492,7 @@ def _sign_new(
         # The only reference this function holds. Nothing persisted it.
         del private_key
     signed["sig"] = signature
-    job = _job(settings, full_name, rdata, start, expiry)
+    job = _job(settings, full_name, rdata, start, expiry, replaces=replaces)
     return signed, job
 
 
@@ -817,7 +827,7 @@ def _verify_raw(public_key, signature: str, data: bytes, alg: Algorithm) -> bool
     return True
 
 
-def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> bytes:
+def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int, replaces: str | None = None) -> bytes:
     wire = base64.b64encode(rdata.to_wire()).decode("ascii")
     apex = absolute_text(settings.zone)
     ttl = key_ttl(expiry - start)
@@ -837,6 +847,14 @@ def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> byt
         "rename_at": expiry,
         "expired": expired,
     }
+    if replaces:
+        # Ack of this refresh deletes both names in the same update as the add.
+        # Whichever is still published goes; a name that is already gone is a no-op.
+        document["replaces"] = replaces
+        document["replace_names"] = [
+            absolute_text(full_key_name(replaces, settings.issuer)),
+            absolute_text(expired_key_name(replaces, settings.issuer)),
+        ]
     return encode_job(
         apex=apex,
         serial=start,

@@ -135,7 +135,7 @@ The issuer publishes a key only when its `<4x8>` id is on the pending list it wr
 
 The deadline is one hour from issue. It is fixed in code, not a config option. After that the ack is HTTP 400 `ack_late` and the pending entry is removed. Entries older than an hour are also removed when another cert is issued, so the list empties itself. The list is files under `/opt/data/pending`, one per key id, so a restart still has the certs that have not been acked and have not gone past the hour.
 
-A refresh does not change the old key. That key stays published under the usual expiry and `exp-` rules. The new key is a new pending id and goes into DNS only when its own ack arrives. Revoking a cert that is still pending drops that entry and does not publish it. Revoking a published cert is unchanged.
+Until the new cert is acked, the old key stays where it is: the live name before `expiry`, or the `exp-` name after it. Ack of a refresh is one zone update that deletes both of those names and adds the new key. The pending file records the old `pubkey` in `replaces`. If that ack never arrives, the pending entry is dropped after an hour and the old cert carries on. If the old key is already gone, because the grace period ended or it was revoked, the ack only publishes the new key. Revoking a cert that is still pending drops that entry and does not publish it. Revoking a published cert is unchanged.
 
 ### Refresh
 
@@ -161,7 +161,7 @@ The issuer checks, and keeps no record of the cert:
 2. The request signature validates under `issuer`, as above. When the cert has `payload.domain`, `issuer` is that domain.
 3. When `payload.until` is set, `start` is before it. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published. A payload with no `until` has no contract end.
 
-It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. Refresh does not delete the old key. Revoke deletes it immediately, and a revoked cert cannot be refreshed.
+It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. The old key stays published until the new cert is acked. That ack removes it, including the `exp-` name if the key has already moved. Revoke deletes a published key immediately, and a revoked cert cannot be refreshed.
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Looking up the name in the cert after `expiry` returns NXDOMAIN. The `exp-` name exists only so the holder can refresh.
 
