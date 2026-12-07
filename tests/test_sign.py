@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.config import DEFAULT_REFRESH_GRACE, ConfigError
 from cert_issuer.issue import IssueError, api_url, full_key_name, issue_cert, refresh_url
@@ -18,7 +18,7 @@ from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
 from cert_issuer.record import ISSUER_ALG, key_ttl
 from cert_issuer.spool import decode_job
-from tests.helpers import app_key, claim, issued, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -374,19 +374,15 @@ def test_client_api_is_signed_unchanged(tmp_path):
         assert caught.value.error == "trailing_dot"
 
 
-def test_the_only_signature_algorithm_is_es384(tmp_path):
+def test_the_issuer_signs_es384_and_a_client_key_is_rejected(tmp_path):
     cert, _job = _issue(tmp_path, _body())
     assert "alg" not in cert
     assert ISSUER_ALG.name == "ES384"
-    _private, spki, _alg = app_key()
-    narrow, _job = _issue(tmp_path, _body(key=spki))
-    assert narrow["payload"]["cert"] == ["age_18-20"]
-    p256 = ec.generate_private_key(ec.SECP256R1())
-    der = p256.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    assert len(base64.b64decode(cert["sig"])) == 96
     with pytest.raises(IssueError) as caught:
-        issue_cert(_body(key=base64.b64encode(der).decode("ascii")), settings(tmp_path), now=_NOW, lookup=signed_ds)
+        issue_cert(_body(key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
     assert caught.value.error == "bad_request"
-    assert "ES384" in str(caught.value)
+    assert "key" in str(caught.value)
 
 
 def test_unknown_top_level_key_is_rejected(tmp_path):

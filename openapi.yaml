@@ -49,8 +49,8 @@ paths:
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
-        The request `key` is the app's public key, standard base64 SPKI.
-        The response is the cert with no `sig`. The app adds `sig`.
+        The issuer generates a fresh ES384 key, signs the cert, and drops
+        the private key. The response includes `sig`. The request has no `key`.
         The TXT is not published until `POST /v1/certs/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
@@ -88,7 +88,6 @@ paths:
               age:
                 summary: Age cert for one hour
                 value:
-                  key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
                   lifetime: 3600
                   payload:
                     domain: shop.example
@@ -100,12 +99,12 @@ paths:
       responses:
         "201":
           description: |
-            The cert, with no `sig`. The key TXT is not published until
-            `/v1/certs/ack`.
+            The signed cert. The private key is not returned. The key TXT
+            is not published until `/v1/certs/ack`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/UnsignedCert"
+                $ref: "#/components/schemas/Cert"
         "400":
           description: The request was refused.
           content:
@@ -226,7 +225,6 @@ paths:
                   expiry: 1700007200
                   payload:
                     lifetime: 3600
-                    key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
                     cert:
                       pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
                       issuer: example.com
@@ -243,13 +241,13 @@ paths:
       responses:
         "201":
           description: |
-            The new cert, with no `sig`. `api` is the issuer's current
+            The new signed cert. `api` is the issuer's current
             `api`. The old key is unchanged. The new key is published
             only after `/v1/certs/ack`. This response is not a redirect.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/UnsignedCert"
+                $ref: "#/components/schemas/Cert"
         "400":
           description: The refresh was refused. After `payload.until` the error is `contract_expired`.
           content:
@@ -492,20 +490,13 @@ components:
     CertRequest:
       type: object
       additionalProperties: false
-      required: [payload, key]
+      required: [payload]
       description: |
         `payload` is required and is copied into the cert unchanged.
         `payload.domain` and `payload.until` are mandatory when
         `payload.cert` is a non-empty list, and optional otherwise.
         The issuer does not change `until`. When it is set, it caps `expiry`.
       properties:
-        key:
-          type: string
-          description: |
-            Required. Standard base64 of the ES384 SPKI DER the app generated.
-            Not copied into the cert.
-            The TXT published after ack carries this public key.
-          examples: ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"]
         lifetime:
           type: integer
           description: |
@@ -714,7 +705,7 @@ components:
       description: |
         The same Signed Object as ack. Sent directly to the `api` host in
         `payload.cert`, path `/v1/certs/refresh`. Do not follow a redirect.
-        `payload.key` is the new cert's ES384 SPKI. `payload.lifetime` is optional.
+        The issuer generates the new key. `payload.lifetime` is optional.
       properties:
         pubkey:
           type: string
@@ -728,13 +719,10 @@ components:
         payload:
           type: object
           additionalProperties: false
-          required: [cert, key]
+          required: [cert]
           properties:
             cert:
               $ref: "#/components/schemas/Cert"
-            key:
-              type: string
-              description: Standard base64 ES384 SPKI for the new cert. Not copied into the cert.
             lifetime:
               type: integer
               description: |

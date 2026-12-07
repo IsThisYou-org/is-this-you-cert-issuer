@@ -58,14 +58,12 @@ def sign_cert(private, alg, cert) -> dict:
 
 
 def issued(body, settings, now=None, lookup=None):
-    """Issue with an app-supplied public key and return the cert the app would sign."""
+    """Issue a cert. The issuer signs it and the private key is already gone."""
 
     prepared = dict(body)
     prepared.pop("alg", None)
-    private, spki, alg = app_key()
-    prepared["key"] = spki
-    cert, job = issue_cert(prepared, settings, now=now, lookup=lookup)
-    return sign_cert(private, alg, cert), job
+    prepared.pop("key", None)
+    return issue_cert(prepared, settings, now=now, lookup=lookup)
 
 
 def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: int = 3600) -> dict:

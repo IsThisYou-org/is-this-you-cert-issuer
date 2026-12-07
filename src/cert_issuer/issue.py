@@ -1,13 +1,13 @@
-"""Build one cert and encode the DNS spool job.
+"""Build one cert, sign it, and encode the DNS spool job.
 
-The app generates the key. This process receives only the public half,
-in the request ``key`` field, and never generates or stores a private
-key. The returned cert has no ``sig``. The app adds ``sig`` with its
-key. The TXT is not published until ``POST /v1/certs/ack``.
+The issuer generates a fresh ES384 key for the cert, signs with it, and
+drops the private key in the same function. The private key is not
+stored, logged, or returned. The public-key TXT waits on the pending
+list until ``POST /v1/certs/ack``.
 
-Ack, refresh, and revoke are Signed Objects. The signature is from a
-single-use key published under the object's ``issuer``. The issuer
-keeps no cert store. The new key waits for its own ack.
+Ack, refresh, and revoke are Signed Objects. That signature is from a
+single-use key the phone holds, published under the object's ``issuer``.
+The issuer keeps no cert store. The new key waits for its own ack.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import dns.rdataclass
 import dns.rdata
 import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
@@ -54,12 +54,12 @@ from cert_issuer.spool import decode_job, encode_job, pending, queue_delete, sub
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
-# The app's key is always ES384. There is no algorithm field.
-_TOP_LEVEL = frozenset({"payload", "lifetime", "api", "key"})
+# The issuer generates the cert key. The request has no public key.
+_TOP_LEVEL = frozenset({"payload", "lifetime", "api"})
 # Ack, refresh, and revoke are Signed Objects. The same fields, one check.
 _SIGNED_FIELDS = frozenset({"pubkey", "issuer", "start", "expiry", "payload", "sig"})
 _ACK_PAYLOAD = frozenset({"cert"})
-_REFRESH_PAYLOAD = frozenset({"cert", "key", "lifetime"})
+_REFRESH_PAYLOAD = frozenset({"cert", "lifetime"})
 # A phone Signed Object lives at most one hour.
 _SIGNED_WINDOW = 3600
 # When present, these payload fields are lists of strings. Not rewritten.
@@ -86,7 +86,7 @@ def issue_cert(
     now: int | None = None,
     lookup: Lookup | None = None,
 ) -> tuple[dict, bytes]:
-    """Return the unsigned cert and the spool job for the app's public key."""
+    """Return the signed cert and the spool job for its public key."""
 
     if not isinstance(body, dict):
         raise IssueError(400, "bad_request", "JSON body must be an object")
@@ -97,16 +97,13 @@ def issue_cert(
     api = _cert_api(body, settings)
     payload, until = _payload(body, start, _lookup(settings, lookup))
     lifetime = _lifetime(body, settings, _default_lifetime(settings, payload))
-    alg, public_key = _client_public_key(body)
-    return _prepare_new(
+    return _sign_new(
         payload=payload,
         api=api,
         lifetime=lifetime,
         until=until,
         settings=settings,
         start=start,
-        alg=alg,
-        public_key=public_key,
     )
 
 
@@ -138,16 +135,13 @@ def refresh_cert(
     _same_holder(signed, old)
     until = _read_until(old["payload"], start, required=_is_cert(old["payload"]))
     lifetime = _lifetime(signed["payload"], settings, _default_lifetime(settings, old["payload"]))
-    alg, public_key = _client_public_key(signed["payload"])
-    return _prepare_new(
+    return _sign_new(
         payload=dict(old["payload"]),
         api=settings.api,
         lifetime=lifetime,
         until=until,
         settings=settings,
         start=start,
-        alg=alg,
-        public_key=public_key,
     )
 
 
@@ -203,8 +197,8 @@ def ack_cert(
     """Publish a pending key after the same Signed Object refresh uses.
 
     ``issuer`` is the domain the signing key is published under.
-    The cert must be the one this server returned,
-    with ``sig`` added by the app's key. A repeat ack of a key that was
+    The cert must be the one this server returned, including the
+    ``sig`` this server made. A repeat ack of a key that was
     already published succeeds and does not publish again. A key id this
     server did not issue is ``ack_unknown``. An ack more than an hour
     after issue is ``ack_late`` and the pending entry is dropped.
@@ -458,47 +452,45 @@ def _published_job(settings: Settings, key_id: str) -> bytes | None:
     return None
 
 
-def _client_public_key(body: dict):
-    """The app's public key. It is always an ES384 SPKI."""
-
-    raw = body.get("key")
-    if not isinstance(raw, str) or raw == "":
-        raise IssueError(400, "bad_request", "key is required")
-    alg = ISSUER_ALG
-    try:
-        public_key = load_der_public_key(base64.b64decode(raw, validate=True))
-    except Exception as exc:
-        raise IssueError(400, "bad_request", "key must be standard base64 of an SPKI") from exc
-    if not isinstance(public_key, ec.EllipticCurvePublicKey) or public_key.curve.name != alg.curve.name:
-        raise IssueError(400, "bad_request", "key must be an ES384 public key")
-    return alg, public_key
-
-
-def _prepare_new(
+def _sign_new(
     payload: dict,
     api: str,
     lifetime: int,
     until: int | None,
     settings: Settings,
     start: int,
-    alg: Algorithm,
-    public_key,
 ) -> tuple[dict, bytes]:
+    """Sign one cert with a fresh ES384 key, then drop that private key."""
+
     expiry = _expiry(start, lifetime, until)
-    key_label = generate(settings.zone, start)
-    pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
-    full_name = full_key_name(pubkey, settings.issuer)
-    cert = {
-        "pubkey": pubkey,
-        "issuer": settings.issuer,
-        "api": api,
-        "start": start,
-        "expiry": expiry,
-        "payload": payload,
-    }
-    rdata = public_key_txt(public_key, alg)
+    private_key = ec.generate_private_key(ISSUER_ALG.curve)
+    try:
+        key_label = generate(settings.zone, start)
+        pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
+        full_name = full_key_name(pubkey, settings.issuer)
+        signed = {
+            "pubkey": pubkey,
+            "issuer": settings.issuer,
+            "api": api,
+            "start": start,
+            "expiry": expiry,
+            "payload": payload,
+        }
+        signature = _sign(private_key, canonicalize(signed))
+        rdata = public_key_txt(private_key.public_key())
+    finally:
+        # The only reference this function holds. Nothing persisted it.
+        del private_key
+    signed["sig"] = signature
     job = _job(settings, full_name, rdata, start, expiry)
-    return cert, job
+    return signed, job
+
+
+def _sign(private_key, data: bytes) -> str:
+    der_sig = private_key.sign(data, ec.ECDSA(ISSUER_ALG.hash()))
+    part_r, part_s = decode_dss_signature(der_sig)
+    raw = part_r.to_bytes(ISSUER_ALG.size, "big") + part_s.to_bytes(ISSUER_ALG.size, "big")
+    return base64.b64encode(raw).decode("ascii")
 
 
 def _pending_key(settings: Settings, store: PendingStore, record, label: str):

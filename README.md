@@ -23,7 +23,6 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | Field | Required | What happens |
 | --- | --- | --- |
 | `payload` | yes | The client's data. Copied into the cert unchanged, apart from the checks below. |
-| `key` | yes | Standard base64 of the SPKI DER for the ES384 key the app generated. Not copied into the cert. The TXT published after ack is this public key. |
 | `lifetime` | no | Seconds the document should live. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. When omitted, a payload with a non-empty `cert` list uses `cert_default_lifetime` (90 days). An absent or empty `cert` list uses `non_cert_default_lifetime` (1 hour). |
 | `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
 
@@ -55,7 +54,7 @@ Fields inside `payload`:
 `cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
 
 ```json
-{"lifetime":3600,"key":"<base64 ES384 SPKI>","payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
+{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
 ```
 
 In this age example, `permit` `["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
@@ -78,9 +77,9 @@ HTTP 201. JSON object.
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until` when that is set. |
 | `payload` | Your payload, unchanged. `domain` is present when the request was a cert. |
-| `sig` | The signature. See below. |
+| `sig` | The issuer's ES384 signature over the other fields. See below. |
 
-The TXT record shows up a moment later. The response is sent when the publish job is queued.
+The issuer generated the key, signed this cert, and dropped the private key. It is not in the response. The TXT is not published until ack.
 
 ### Errors
 
@@ -109,7 +108,7 @@ JSON: `{"error": "...", "message": "..."}`
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
 
-The HTTP body is the cert. It has no `sig`. The app adds `sig`, standard base64 of raw `r || s` over the JCS of the cert with `sig` left out, using the key whose public half it sent. The TXT is not in DNS yet.
+The HTTP body is the cert, including `sig`. The issuer made that signature with a fresh ES384 key and then dropped the private key. The phone never sends or holds the cert key. The TXT is not in DNS yet.
 
 ### Ack
 
@@ -123,7 +122,7 @@ The app posts a Signed Object. Refresh and revoke use the same object. The phone
 | `issuer` | yes | Domain that key is published under. When the cert has `payload.domain`, this is that domain. |
 | `start` | yes | Unix seconds. |
 | `expiry` | yes | Unix seconds, at most one hour after `start`. A longer window, or an `expiry` that is not still ahead, is refused. |
-| `payload` | yes | What this request needs. For ack, `cert`: the cert from issue or refresh, plus `sig` from the app's key. |
+| `payload` | yes | What this request needs. For ack, `cert`: the signed cert this server returned. |
 | `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this object with `sig` left out. |
 
 ```json
@@ -146,10 +145,10 @@ The app refreshes by posting straight to the `api` endpoint named in the cert it
 
 Clients must not follow an HTTP redirect. A redirect is a failed refresh. This service never answers a refresh with a redirect.
 
-The body is the same Signed Object as ack. `payload.cert` is the old signed cert. `payload.key` is the standard base64 ES384 SPKI for the new cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default.
+The body is the same Signed Object as ack. `payload.cert` is the old signed cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default. The issuer generates the new cert key. The request has no `key`.
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"key":"<base64 ES384 SPKI>","lifetime":3600},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
 ```
 
 There is no `reqid`. The cert's `pubkey` names it.
@@ -202,7 +201,7 @@ The decoded bytes are raw `r || s`. `r` is 48 bytes. `s` is 48 bytes. Both are b
 
 That is the JWS ES384 encoding (RFC 7518). It is not DER.
 
-Every signature is ES384, P-384, SHA-384, algorithm 14. The app's `key`, the cert `sig`, and the phone's Signed Object all use it.
+Every signature is ES384, P-384, SHA-384, algorithm 14. The issuer signs the cert. The phone signs ack, refresh, and revoke.
 
 ## DNS record
 

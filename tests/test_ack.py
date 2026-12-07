@@ -17,7 +17,7 @@ from cert_issuer.names import generate
 from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import app_key, claim, issued, proof, settings, sign_cert, signed_ds
+from tests.helpers import claim, issued, proof, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -26,12 +26,11 @@ def test_ack_in_time_publishes_and_repeat_is_harmless(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    private, spki, alg = app_key()
-    issued_body = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
-    assert "sig" not in issued_body
+    issued_body = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    assert isinstance(issued_body["sig"], str) and issued_body["sig"]
     assert "key" not in issued_body
     assert pending(cfg.spool_dir) == []
-    signed = sign_cert(private, alg, issued_body)
+    signed = issued_body
 
     first = client.post("/v1/certs/ack", json=_proof(user, user_name, signed))
     assert first.status_code == 200
@@ -49,8 +48,7 @@ def test_late_ack_is_rejected_and_dropped(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    _private, spki, _alg = app_key()
-    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
     path = cfg.pending_dir / cert["pubkey"].split(".", 1)[0]
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["issued_at"] = _NOW - ACK_WINDOW - 1
@@ -79,9 +77,8 @@ def test_unknown_key_and_bad_signature(tmp_path):
     assert unknown.status_code == 400
     assert unknown.get_json()["error"] == "ack_unknown"
 
-    private, spki, alg = app_key()
-    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
-    signed = sign_cert(private, alg, cert)
+    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    signed = cert
     body = _proof(user, user_name, signed)
     body["sig"] = "A" * 88
     bad = client.post("/v1/certs/ack", json=body)
@@ -95,8 +92,7 @@ def test_revoke_while_pending_drops_the_entry(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    _private, spki, _alg = app_key()
-    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
     revoked = client.post("/v1/certs/revoke", json=_proof(user, user_name, cert))
     assert revoked.status_code == 200
     assert revoked.get_json() == {"pubkey": cert["pubkey"]}
@@ -112,13 +108,12 @@ def test_pending_list_survives_a_new_process(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
     first = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    private, spki, alg = app_key()
-    cert = first.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    cert = first.post("/v1/certs", json={"payload": _payload()}).get_json()
     label = cert["pubkey"].split(".", 1)[0]
     assert PendingStore(cfg.pending_dir).get(label) is not None
 
     second = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    acked = second.post("/v1/certs/ack", json=_proof(user, user_name, sign_cert(private, alg, cert)))
+    acked = second.post("/v1/certs/ack", json=_proof(user, user_name, cert))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == 1
     assert PendingStore(cfg.pending_dir).get(label).acked
@@ -152,8 +147,7 @@ def test_signed_object_window(tmp_path):
 def test_ack_library_clock_rejects_a_late_request(tmp_path):
     cfg = settings(tmp_path)
     client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    _private, spki, _alg = app_key()
-    cert = client.post("/v1/certs", json={"key": spki, "payload": _payload()}).get_json()
+    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
     user, user_name, lookup = _domain_key()
     late = int(cert["start"]) + ACK_WINDOW + 1
     with pytest.raises(IssueError) as caught:
@@ -184,14 +178,13 @@ def test_refresh_key_waits_for_its_own_ack(tmp_path):
     user, user_name, lookup = _domain_key(cert, job)
     client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
     before = len(pending(cfg.spool_dir))
-    private, spki, alg = app_key()
-    refreshed = client.post("/v1/certs/refresh", json=_proof(user, user_name, cert, key=spki, lifetime=30))
+    refreshed = client.post("/v1/certs/refresh", json=_proof(user, user_name, cert, lifetime=30))
     assert refreshed.status_code == 201
     body = refreshed.get_json()
     assert body["pubkey"] != cert["pubkey"]
-    assert "sig" not in body
+    assert isinstance(body["sig"], str) and body["sig"]
     assert len(pending(cfg.spool_dir)) == before
-    acked = client.post("/v1/certs/ack", json=_proof(user, user_name, sign_cert(private, alg, body)))
+    acked = client.post("/v1/certs/ack", json=_proof(user, user_name, body))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == before + 1
     key_id = body["pubkey"].split(".", 1)[0]
@@ -228,13 +221,11 @@ def _domain_key(cert=None, job=None):
     return user, user_name, lookup
 
 
-def _proof(user, user_name, cert, key=None, lifetime=None, now=None):
+def _proof(user, user_name, cert, lifetime=None, now=None):
     import time
 
     stamp = int(time.time()) if now is None else now
     payload = {"cert": cert}
-    if key is not None:
-        payload["key"] = key
     if lifetime is not None:
         payload["lifetime"] = lifetime
     domain = "signed.example"
