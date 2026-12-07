@@ -76,6 +76,7 @@ def main() -> None:
             _verify(cert, strings)
             certs.append((cert, full))
         _expect_refresh_refused(http_port, certs[0][0])
+        _expect_revoke_refused(http_port, certs[0][0])
         for cert, full in certs:
             _wait_gone(dns_port, full, cert["expiry"])
     except Exception:
@@ -379,6 +380,23 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
         raise SystemExit(f"refresh answered with a redirect: {status} {body!r}")
     if status != 400 or not isinstance(body, dict) or body.get("error") != "cert_key_invalid":
         raise SystemExit(f"refresh was not refused: {status} {body!r}\n{_logs()}")
+
+
+def _expect_revoke_refused(port: int, cert: dict) -> None:
+    user_key = generate("user.example", int(time.time()))
+    status, body = post_json(
+        f"http://127.0.0.1:{port}/v1/certs/revoke",
+        {
+            "cert": cert,
+            "pubkey": user_key,
+            "sig": "AAAA"
+        },
+        timeout=50,
+    )
+    if 300 <= status < 400:
+        raise SystemExit(f"revoke answered with a redirect: {status} {body!r}")
+    if status != 400 or not isinstance(body, dict) or body.get("error") != "cert_key_invalid":
+        raise SystemExit(f"revoke was not refused: {status} {body!r}\n{_logs()}")
 
 
 if __name__ == "__main__":

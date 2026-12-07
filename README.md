@@ -142,6 +142,24 @@ If the issuer changes the `api` it writes into certs, it must keep every previou
 
 `src/cert_issuer/client.py` is the reference POST. It does not follow redirects.
 
+## Revocation
+
+The issuer may delete a cert's key TXT at any time. Expiry is one such delete. A holder can ask for another. Whoever deletes the key, a verifier still treats the cert as live until that TXT has expired from its cache. The key TXT TTL is the maximum delay: 60 seconds when the final lifetime, `expiry` minus `start`, is under 86400 seconds, and 3600 seconds otherwise. A cert of a day or longer can therefore take up to an hour to be seen as revoked. A short-lived cert takes at most 60 seconds. After the name is gone, a negative answer is cached for the SOA TTL, 300 seconds.
+
+### Asking for a delete
+
+`POST /v1/certs/revoke` on the `api` host named in the cert. Send it there directly. A redirect is a failed revoke. This service does not answer with one.
+
+The body is the same proof as refresh, without `lifetime`:
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `cert` | yes | The signed cert, including `sig`. |
+| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. |
+| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. |
+
+There is no `reqid`. The checks are the ones refresh uses for the old cert and the user key. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the TXT by the same path it uses at expiry. If that key is already gone, the error is `cert_key_invalid`.
+
 ## Signed bytes
 
 1. Remove `sig`.
@@ -172,9 +190,9 @@ The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not 
 
 The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
 
-The TXT TTL follows the cert's final lifetime, `expiry` minus `start`. Under 86400 seconds the TTL is 60. At 86400 seconds or more it is 3600. Verifiers still check `expiry` in the cert. The TTL only affects how fast an early delete is seen.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. Verifiers still check `expiry`. How long a deletion takes to be seen is under Revocation.
 
-The record is removed at `expiry`.
+The record is removed at `expiry`, or sooner when the key is deleted.
 
 ## Names
 
@@ -262,7 +280,7 @@ These are fixed in code:
 * DNS port 53
 * Issuer signature `ES384`, P-384, SHA-384
 * Accepted client `alg` values `ES256` and `ES384`
-* TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 3600. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
+* TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 3600. SOA TTL 300 seconds. See Revocation.
 * Body limit 8192 bytes
 * JSON DoH timeout 10 seconds
 * Refresh path `/v1/certs/refresh`, and no HTTP redirect on that path

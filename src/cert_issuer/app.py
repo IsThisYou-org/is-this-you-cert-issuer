@@ -12,7 +12,7 @@ import dns.rdatatype
 from flask import Flask, jsonify, request
 
 from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.issue import IssueError, issue_cert, refresh_cert
+from cert_issuer.issue import IssueError, issue_cert, refresh_cert, revoke_cert
 from dnssec_validator import DohClient
 from cert_issuer.spool import submit
 
@@ -77,6 +77,23 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return jsonify(error="bad_request", message=str(exc)), 400
         log.info("cert refreshed pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
         return jsonify(cert), 201
+
+    @app.post("/v1/certs/revoke")
+    def revoke():
+        # No redirect. Callers must not follow one, and this view does not send one.
+        body, failed = _json_body()
+        if failed is not None:
+            return failed
+        try:
+            result = revoke_cert(body, settings, lookup=resolve)
+        except IssueError as exc:
+            log.info("revoke refused error=%s", exc.error)
+            return jsonify(error=exc.error, message=exc.message), exc.status
+        except ValueError as exc:
+            log.info("revoke refused error=bad_request")
+            return jsonify(error="bad_request", message=str(exc)), 400
+        log.info("cert revoke queued pubkey=%s", result["pubkey"])
+        return jsonify(result), 200
 
     def _json_body():
         content_type = request.content_type or ""

@@ -265,6 +265,73 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /v1/certs/revoke:
+    post:
+      operationId: revokeCert
+      summary: Delete a cert's published key
+      description: |
+        Sent directly to the `api` host in the cert, path `/v1/certs/revoke`.
+        Clients must not follow a redirect. This operation never responds
+        with one.
+
+        Authentication matches refresh: the old cert must be one this
+        issuer signed, and `sig` must validate under a single-use key
+        published at `payload.domain`. There is no `lifetime` and no
+        `reqid`. No new cert is issued.
+
+        On success the de-spooler deletes the key TXT by the same path
+        it uses at expiry. The issuer may delete a key TXT at any time.
+        Whoever deletes it, verifiers can keep the old TXT until its TTL
+        expires: 60 seconds when `expiry` minus `start` is under 86400
+        seconds, otherwise 3600 seconds (up to an hour for a cert of a
+        day or longer). A negative answer is then cached for the SOA TTL,
+        300 seconds.
+
+        If the key is already gone, the error is `cert_key_invalid`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeRequest"
+      responses:
+        "200":
+          description: |
+            The delete is queued. This response is not a redirect.
+            `pubkey` is the cert's key name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pubkey]
+                properties:
+                  pubkey:
+                    type: string
+        "400":
+          description: The revoke was refused. An already-deleted key is `cert_key_invalid`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                key:
+                  summary: the published key did not validate
+                  value:
+                    error: cert_key_invalid
+                    message: the cert's published key did not validate
+        "413":
+          description: The body is larger than 8192 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: The DNSSEC lookup did not complete.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /health:
     get:
       operationId: health
@@ -470,6 +537,23 @@ components:
             Omitted means the configured default. Not copied into the new cert.
             `expiry` is still capped at `payload.until`.
           examples: [3600]
+
+    RevokeRequest:
+      type: object
+      additionalProperties: false
+      required: [cert, pubkey, sig]
+      description: |
+        Sent directly to the `api` host in `cert`, path `/v1/certs/revoke`.
+        Do not follow a redirect. The signature covers every field except `sig`.
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        pubkey:
+          type: string
+          description: Relative single-use key name under `cert.payload.domain`.
+        sig:
+          type: string
+          description: Standard base64 of raw `r || s` under the user key.
 
     Error:
       type: object

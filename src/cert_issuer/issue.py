@@ -43,13 +43,14 @@ from dnssec_validator import (
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import decode, generate, verify
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
-from cert_issuer.spool import encode_job
+from cert_issuer.spool import encode_job, queue_delete
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
 _TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api"})
 # Refresh fields. ``lifetime`` is optional. There is no request id.
 _REFRESH_FIELDS = frozenset({"cert", "pubkey", "sig", "lifetime"})
+_REVOKE_FIELDS = frozenset({"cert", "pubkey", "sig"})
 # When present, these payload fields are lists of strings. Not rewritten.
 _LIST_FIELDS = ("cert", "permit")
 _HTTPS = "https://"
@@ -109,22 +110,10 @@ def refresh_cert(
     follow a redirect. This route never answers with one.
     """
 
-    if not isinstance(body, dict):
-        raise IssueError(400, "bad_request", "JSON body must be an object")
-    unknown = sorted(key for key in body if key not in _REFRESH_FIELDS)
-    if unknown:
-        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
-    for name in ("cert", "pubkey", "sig"):
-        if name not in body:
-            raise IssueError(400, "bad_request", f"{name} is required")
-    if not isinstance(body["sig"], str) or body["sig"] == "":
-        raise IssueError(400, "bad_request", "sig must be standard base64")
+    old, resolve = _presented_cert(body, settings, lookup, _REFRESH_FIELDS)
     start = _clock(now)
-    resolve = _lookup(settings, lookup)
-    old = _old_cert(body["cert"], settings, resolve)
     until = _until(old["payload"], start)
-    user_name = _user_key_name(body["pubkey"], old["payload"]["domain"])
-    _verify_user(body, user_name, resolve)
+    _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
     lifetime = _lifetime(body, settings)
     return _sign_new(
         payload=dict(old["payload"]),
@@ -134,6 +123,38 @@ def refresh_cert(
         settings=settings,
         start=start,
     )
+
+
+def revoke_cert(body: object, settings: Settings, lookup: Lookup | None = None) -> dict:
+    """Queue deletion of the cert's key TXT.
+
+    Authentication matches refresh. The de-spooler then deletes the TXT
+    by the same path it uses at expiry. There is no new cert and no request id.
+    """
+
+    old, resolve = _presented_cert(body, settings, lookup, _REVOKE_FIELDS)
+    _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
+    full = full_key_name(old["pubkey"], settings.issuer)
+    if queue_delete((settings.spool_dir, settings.live_dir), full) == 0:
+        raise IssueError(400, "cert_key_invalid", "the cert's published key did not validate")
+    return {"pubkey": old["pubkey"]}
+
+
+def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset) -> tuple[dict, object]:
+    """The old cert, after it has been checked as one this server issued."""
+
+    if not isinstance(body, dict):
+        raise IssueError(400, "bad_request", "JSON body must be an object")
+    unknown = sorted(key for key in body if key not in allowed)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    for name in ("cert", "pubkey", "sig"):
+        if name not in body:
+            raise IssueError(400, "bad_request", f"{name} is required")
+    if not isinstance(body["sig"], str) or body["sig"] == "":
+        raise IssueError(400, "bad_request", "sig must be standard base64")
+    resolve = _lookup(settings, lookup)
+    return _old_cert(body["cert"], settings, resolve), resolve
 
 
 def full_key_name(pubkey: str, issuer: str) -> str:

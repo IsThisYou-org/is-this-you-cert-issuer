@@ -39,7 +39,7 @@ TXT at the Key FQDN. Two strings:
 
 `sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
 
-The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. Verifiers still check `expiry`. The TTL only affects how fast an early delete is seen.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 3600 seconds otherwise. That TTL is the longest a deletion takes to be seen: up to an hour for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is then cached for the SOA TTL, 300 seconds. The issuer may delete the key at any time. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect.
 
 ## Config
 

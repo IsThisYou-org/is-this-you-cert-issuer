@@ -27,6 +27,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import dns.name
+
 MAGIC = b"DHZONE1\n"
 
 
@@ -112,6 +114,56 @@ def submit(spool_dir: Path, payload: bytes) -> Path:
             os.unlink(placeholder_name)
         raise
     return Path(placeholder_name)
+
+
+def queue_delete(directories, owner: str) -> int:
+    """Mark every job for ``owner`` expired so the de-spooler deletes it.
+
+    The de-spooler removes a key when ``expires_at`` has passed, with the
+    same RFC 2136 delete it uses at expiry. ``0`` is already in the past.
+    Returns how many job files were updated.
+    """
+
+    wanted = dns.name.from_text(owner)
+    updated = 0
+    for directory in directories:
+        if not isinstance(directory, Path) or not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            try:
+                job = decode_job(path, path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            names = [str(item.get("name", "")) for item in job.document.get("rrsets", [])]
+            if not any(_same_owner(item, wanted) for item in names):
+                continue
+            payload = encode_job(
+                apex=job.apex,
+                serial=job.serial,
+                expires_at=0,
+                parent_zone=job.parent_zone,
+                soa=job.soa,
+                soa_ttl=job.soa_ttl,
+                document=job.document,
+            )
+            _replace(path, payload)
+            updated += 1
+    return updated
+
+
+def _same_owner(stored: str, wanted) -> bool:
+    try:
+        return dns.name.from_text(stored) == wanted
+    except Exception:
+        return False
+
+
+def _replace(path: Path, payload: bytes) -> None:
+    temporary = path.with_name(f".{path.name}.revoke")
+    temporary.write_bytes(payload)
+    os.replace(temporary, path)
 
 
 def pending(spool_dir: Path) -> list[Path]:
