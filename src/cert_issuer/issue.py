@@ -1,20 +1,26 @@
-"""Build one cert, sign it, and encode the DNS spool job.
+"""Build one cert and encode the DNS spool job.
 
-The private key exists only inside the signing helper. It is not written
-anywhere and is not returned.
+The app generates the key. This process receives only the public half,
+in the request ``key`` field, and never generates or stores a private
+key. The returned cert has no ``sig``. The app adds ``sig`` with its
+key. The TXT is not published until ``POST /v1/certs/ack``.
 
-A refresh presents the old cert and a signature from a single-use key
-published under ``payload.domain``. The issuer keeps no cert store.
+A refresh or ack presents a signature from a single-use key published
+under ``payload.domain``. The issuer keeps no cert store. The new key
+waits for its own ack.
 """
 
 from __future__ import annotations
 
 import base64
 import time
+from pathlib import Path
 
+import dns.rdataclass
+import dns.rdata
 import dns.rdatatype
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
@@ -42,15 +48,18 @@ from dnssec_validator import (
 )
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import decode, generate, verify
+from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
-from cert_issuer.spool import encode_job, queue_delete
+from cert_issuer.spool import decode_job, encode_job, pending, queue_delete, submit
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
-_TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api"})
-# Refresh fields. ``lifetime`` is optional. There is no request id.
-_REFRESH_FIELDS = frozenset({"cert", "pubkey", "sig", "lifetime"})
+_TOP_LEVEL = frozenset({"payload", "alg", "lifetime", "api", "key"})
+# Refresh fields. ``lifetime`` is optional. ``key`` is the new cert's public key.
+# There is no request id.
+_REFRESH_FIELDS = frozenset({"cert", "pubkey", "sig", "lifetime", "key", "alg"})
 _REVOKE_FIELDS = frozenset({"cert", "pubkey", "sig"})
+_ACK_FIELDS = _REVOKE_FIELDS
 # When present, these payload fields are lists of strings. Not rewritten.
 _LIST_FIELDS = ("cert", "permit")
 _HTTPS = "https://"
@@ -75,7 +84,7 @@ def issue_cert(
     now: int | None = None,
     lookup: Lookup | None = None,
 ) -> tuple[dict, bytes]:
-    """Return the signed cert and the spool-file bytes for its public key."""
+    """Return the unsigned cert and the spool job for the app's public key."""
 
     if not isinstance(body, dict):
         raise IssueError(400, "bad_request", "JSON body must be an object")
@@ -87,13 +96,16 @@ def issue_cert(
     lifetime = _lifetime(body, settings)
     api = _cert_api(body, settings)
     payload, until = _payload(body, start, _lookup(settings, lookup))
-    return _sign_new(
+    alg, public_key = _client_public_key(body)
+    return _prepare_new(
         payload=payload,
         api=api,
         lifetime=lifetime,
         until=until,
         settings=settings,
         start=start,
+        alg=alg,
+        public_key=public_key,
     )
 
 
@@ -122,13 +134,16 @@ def refresh_cert(
     until = _until(old["payload"], start)
     _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
     lifetime = _lifetime(body, settings)
-    return _sign_new(
+    alg, public_key = _client_public_key(body)
+    return _prepare_new(
         payload=dict(old["payload"]),
         api=settings.api,
         lifetime=lifetime,
         until=until,
         settings=settings,
         start=start,
+        alg=alg,
+        public_key=public_key,
     )
 
 
@@ -153,6 +168,122 @@ def revoke_cert(
     if queue_delete((settings.spool_dir, settings.live_dir), full) == 0:
         raise IssueError(400, "cert_key_invalid", "the cert's published key did not validate")
     return {"pubkey": old["pubkey"]}
+
+
+def hold_for_ack(settings: Settings, cert: dict, job: bytes) -> None:
+    """Remember this key id until the app acks."""
+
+    label = str(cert["pubkey"]).split(".", 1)[0]
+    try:
+        PendingStore(settings.pending_dir).add(
+            label,
+            int(cert["start"]),
+            job,
+            _spki_from_job(job),
+            int(cert["start"]),
+            cert=cert,
+        )
+    except FileExistsError as exc:
+        raise IssueError(500, "clock", "key id already pending") from exc
+
+
+def ack_cert(
+    body: object,
+    settings: Settings,
+    lookup: Lookup | None = None,
+    now: int | None = None,
+) -> dict:
+    """Publish a pending key after the same proof refresh uses.
+
+    ``pubkey`` and ``sig`` are a single-use key published under
+    ``payload.domain``. The cert must be the one this server returned,
+    with ``sig`` added by the app's key. A repeat ack of a key that was
+    already published succeeds and does not publish again. A key id this
+    server did not issue is ``ack_unknown``. An ack more than an hour
+    after issue is ``ack_late`` and the pending entry is dropped.
+    """
+
+    if not isinstance(body, dict):
+        raise IssueError(400, "bad_request", "JSON body must be an object")
+    unknown = sorted(key for key in body if key not in _ACK_FIELDS)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    for name in ("cert", "pubkey", "sig"):
+        if name not in body:
+            raise IssueError(400, "bad_request", f"{name} is required")
+    if not isinstance(body["sig"], str) or body["sig"] == "":
+        raise IssueError(400, "bad_request", "sig must be standard base64")
+    cert = body["cert"]
+    if not isinstance(cert, dict) or not isinstance(cert.get("pubkey"), str):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    if not isinstance(cert.get("payload"), dict):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    label = cert["pubkey"].split(".", 1)[0]
+    if decode(label) is None:
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    stamp = _clock(now)
+    store = PendingStore(settings.pending_dir)
+    store.sweep(stamp, keep=label)
+    record = store.get(label)
+    if record is not None and not record.acked and stamp > record.issued_at + ACK_WINDOW:
+        store.delete(label)
+        raise IssueError(400, "ack_late", "the ack arrived more than an hour after the cert was issued")
+    public_key, job = _pending_key(settings, store, record, label)
+    if record is not None and not _same_issued_cert(record.cert, cert):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    resolve = _lookup(settings, lookup)
+    _verify_user(body, _user_key_name(body["pubkey"], cert["payload"]["domain"]), resolve)
+    if not isinstance(public_key, ec.EllipticCurvePublicKey) or not _cert_signed_by(cert, public_key):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    if job is not None:
+        submit(settings.spool_dir, job)
+        store.mark_acked(label)
+    elif record is not None and record.acked and stamp > record.issued_at + ACK_WINDOW:
+        store.delete(label)
+    return {"pubkey": cert["pubkey"]}
+
+
+def revoke_pending(
+    body: object,
+    settings: Settings,
+    lookup: Lookup | None = None,
+    now: int | None = None,
+) -> dict | None:
+    """Drop a cert that has not been published yet.
+
+    ``None`` means this key is not pending, so the caller uses the
+    published-key revoke. A pending cert is removed only after the same
+    user-key proof as a published revoke, checked against the stored key
+    instead of DNS.
+    """
+
+    if not isinstance(body, dict):
+        return None
+    cert = body.get("cert")
+    if not isinstance(cert, dict) or not isinstance(cert.get("pubkey"), str):
+        return None
+    label = cert["pubkey"].split(".", 1)[0]
+    if decode(label) is None:
+        return None
+    store = PendingStore(settings.pending_dir)
+    record = store.get(label)
+    if record is None or record.acked or record.job is None:
+        return None
+    unknown = sorted(key for key in body if key not in _REVOKE_FIELDS)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    for name in ("cert", "pubkey", "sig"):
+        if name not in body:
+            raise IssueError(400, "bad_request", f"{name} is required")
+    if not _same_issued_cert(record.cert, cert):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    payload = cert.get("payload")
+    if not isinstance(payload, dict):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    resolve = _lookup(settings, lookup)
+    _verify_user(body, _user_key_name(body["pubkey"], payload["domain"]), resolve)
+    store.delete(label)
+    return {"pubkey": cert["pubkey"]}
 
 
 def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset, now: int) -> tuple[dict, object]:
@@ -248,37 +379,110 @@ def _clock(now: int | None) -> int:
     return start
 
 
-def _sign_new(
+def _cert_signed_by(cert: dict, public_key) -> bool:
+    if not isinstance(cert.get("sig"), str) or not isinstance(public_key, ec.EllipticCurvePublicKey):
+        return False
+    alg = next((item for item in ALGORITHMS.values() if item.curve.name == public_key.curve.name), None)
+    if alg is None:
+        return False
+    signed = dict(cert)
+    signature = signed.pop("sig")
+    try:
+        data = canonicalize(signed)
+    except (TypeError, ValueError):
+        return False
+    return _verify_raw(public_key, signature, data, alg)
+
+
+def _spki_from_job(job: bytes) -> bytes:
+    decoded = decode_job(Path("job"), job)
+    item = decoded.document["rrsets"][0]
+    wire = base64.b64decode(item["wire"][0])
+    rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
+    strings = [part.decode("ascii") for part in rdata.strings]
+    return base64.b64decode(strings[1], validate=True)
+
+
+def _published_job(settings: Settings, key_id: str) -> bytes | None:
+    """A spool or live job whose key id was already published."""
+
+    for directory in (settings.spool_dir, settings.live_dir):
+        for path in pending(directory):
+            try:
+                data = path.read_bytes()
+                job = decode_job(path, data)
+            except (OSError, ValueError):
+                continue
+            live = str(job.document.get("live_name", ""))
+            if live.split(".", 1)[0] == key_id:
+                return data
+    return None
+
+
+def _client_public_key(body: dict):
+    """The app's public key. ``alg`` selects the curve. Default is ES384."""
+
+    alg_name = body.get("alg", ISSUER_ALG.name)
+    if alg_name not in ALGORITHMS:
+        names = ", ".join(sorted(ALGORITHMS))
+        raise IssueError(400, "unsupported_alg", f"alg must be one of {names}")
+    raw = body.get("key")
+    if not isinstance(raw, str) or raw == "":
+        raise IssueError(400, "bad_request", "key is required")
+    alg = ALGORITHMS[alg_name]
+    try:
+        public_key = load_der_public_key(base64.b64decode(raw, validate=True))
+    except Exception as exc:
+        raise IssueError(400, "bad_request", "key must be standard base64 of an SPKI") from exc
+    if not isinstance(public_key, ec.EllipticCurvePublicKey) or public_key.curve.name != alg.curve.name:
+        raise IssueError(400, "bad_request", "key does not match alg")
+    return alg, public_key
+
+
+def _prepare_new(
     payload: dict,
     api: str,
     lifetime: int,
     until: int,
     settings: Settings,
     start: int,
+    alg: Algorithm,
+    public_key,
 ) -> tuple[dict, bytes]:
     expiry = _expiry(start, lifetime, until)
-    private_key = ec.generate_private_key(ISSUER_ALG.curve)
-    try:
-        key_label = generate(settings.zone, start)
-        pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
-        full_name = full_key_name(pubkey, settings.issuer)
-        signed = {
-            "pubkey": pubkey,
-            "issuer": settings.issuer,
-            "api": api,
-            "start": start,
-            "expiry": expiry,
-            "payload": payload,
-        }
-        signature = _sign(private_key, canonicalize(signed))
-        rdata = public_key_txt(private_key.public_key())
-    finally:
-        # Drop the only reference this function holds. Nothing persisted it.
-        del private_key
-
-    signed["sig"] = signature
+    key_label = generate(settings.zone, start)
+    pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
+    full_name = full_key_name(pubkey, settings.issuer)
+    cert = {
+        "pubkey": pubkey,
+        "issuer": settings.issuer,
+        "api": api,
+        "start": start,
+        "expiry": expiry,
+        "payload": payload,
+    }
+    rdata = public_key_txt(public_key, alg)
     job = _job(settings, full_name, rdata, start, expiry)
-    return signed, job
+    return cert, job
+
+
+def _pending_key(settings: Settings, store: PendingStore, record, label: str):
+    if record is not None and record.job is not None and not record.acked:
+        return load_der_public_key(record.spki), record.job
+    if record is not None and record.acked:
+        return load_der_public_key(record.spki), None
+    published = _published_job(settings, label)
+    if published is None:
+        raise IssueError(400, "ack_unknown", "no cert with this key is waiting to be published")
+    return load_der_public_key(_spki_from_job(published)), None
+
+
+def _same_issued_cert(stored, presented: dict) -> bool:
+    if not isinstance(stored, dict):
+        return True
+    left = {key: value for key, value in stored.items() if key != "sig"}
+    right = {key: value for key, value in presented.items() if key != "sig"}
+    return left == right
 
 
 def _cert_api(body: dict, settings: Settings) -> str:
@@ -455,7 +659,7 @@ def _verify_issuer_key(signed: dict, signature: str, full_name: str, lookup) -> 
     data = canonicalize(signed)
     for strings in records:
         parsed = _parse_txt_key(strings)
-        if parsed is None or parsed[0].name != ISSUER_ALG.name:
+        if parsed is None:
             continue
         saw_key = True
         if _verify_raw(parsed[1], signature, data, parsed[0]):
@@ -572,16 +776,6 @@ def _verify_raw(public_key, signature: str, data: bytes, alg: Algorithm) -> bool
     except Exception:
         return False
     return True
-
-
-def _sign(private_key, data: bytes) -> str:
-    """Standard base64 of raw ``r || s``. Not DER, not base64url."""
-
-    der_sig = private_key.sign(data, ec.ECDSA(ISSUER_ALG.hash()))
-    part_r, part_s = decode_dss_signature(der_sig)
-    width = ISSUER_ALG.size
-    raw = part_r.to_bytes(width, "big") + part_s.to_bytes(width, "big")
-    return base64.b64encode(raw).decode("ascii")
 
 
 def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> bytes:

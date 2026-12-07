@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 from cert_issuer.config import Settings
+from cert_issuer.issue import issue_cert
+from cert_issuer.jcs import canonicalize
+from cert_issuer.record import ALGORITHMS
 
 _NOW = 1_700_000_000
 
@@ -28,6 +37,38 @@ def signed_ds(name, rrtype):
     return "secure"
 
 
+def app_key(alg_name="ES384"):
+    """A key the app would generate. The issuer only sees the SPKI."""
+
+    alg = ALGORITHMS[alg_name]
+    private = ec.generate_private_key(alg.curve)
+    der = private.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return private, base64.b64encode(der).decode("ascii"), alg
+
+
+def sign_cert(private, alg, cert) -> dict:
+    """Add ``sig`` the way the app does, over the cert with ``sig`` left out."""
+
+    signed = {key: value for key, value in cert.items() if key != "sig"}
+    der_sig = private.sign(canonicalize(signed), ec.ECDSA(alg.hash()))
+    part_r, part_s = decode_dss_signature(der_sig)
+    raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
+    signed["sig"] = base64.b64encode(raw).decode("ascii")
+    return signed
+
+
+def issued(body, settings, now=None, lookup=None):
+    """Issue with an app-supplied public key and return the cert the app would sign."""
+
+    prepared = dict(body)
+    alg_name = prepared.get("alg", "ES384")
+    private, spki, alg = app_key(alg_name)
+    prepared["key"] = spki
+    prepared["alg"] = alg_name
+    cert, job = issue_cert(prepared, settings, now=now, lookup=lookup)
+    return sign_cert(private, alg, cert), job
+
+
 def settings(tmp_path, **overrides) -> Settings:
     values = {
         "issuer": "example.com",
@@ -37,6 +78,7 @@ def settings(tmp_path, **overrides) -> Settings:
         "default_lifetime": 60,
         "spool_dir": tmp_path / "spool",
         "live_dir": tmp_path / "live",
+        "pending_dir": tmp_path / "pending",
         "tsig_path": tmp_path / "tsig.key",
         "knot_conf": tmp_path / "knot.conf",
         "zone_dir": tmp_path / "knot",

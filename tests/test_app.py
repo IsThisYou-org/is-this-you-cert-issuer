@@ -1,12 +1,9 @@
 """HTTP behaviour for payload and alg."""
 
-import base64
-
 from cert_issuer.app import create_app
-from cert_issuer.record import ISSUER_ALG
 from dnssec_validator import ApiError, InsecureDelegation
 from cert_issuer.spool import pending
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import app_key, claim, settings, signed_ds
 
 # Far enough ahead of the test machine's clock that expiry is not capped.
 _UNTIL = 4_000_000_000
@@ -27,16 +24,20 @@ def _client(tmp_path, lookup=None, **overrides):
 
 def test_issue_over_http(tmp_path):
     client, app = _client(tmp_path)
+    _private, spki, _alg = app_key("ES256")
     response = client.post(
         "/v1/certs",
         json={
             "alg": "ES256",
+            "key": spki,
             "lifetime": 120,
             "payload": _claim(cert=["age_18-20"], permit=["shop.example"], color="#336699", label="Age"),
         },
     )
     assert response.status_code == 201
     cert = response.get_json()
+    assert "key" not in cert
+    assert "sig" not in cert
     assert cert["expiry"] - cert["start"] == 120
     assert "lifetime" not in cert
     assert cert["payload"]["domain"] == "signed.example"
@@ -46,8 +47,8 @@ def test_issue_over_http(tmp_path):
     assert cert["payload"]["permit"] == ["shop.example"]
     assert cert["payload"]["color"] == "#336699"
     assert cert["payload"]["label"] == "Age"
-    assert len(base64.b64decode(cert["sig"])) == ISSUER_ALG.size * 2
-    assert len(pending(app.config["settings"].spool_dir)) == 1
+    assert pending(app.config["settings"].spool_dir) == []
+    assert (app.config["settings"].pending_dir / cert["pubkey"].split(".", 1)[0]).is_file()
 
 
 def test_unsupported_alg_is_json(tmp_path):
@@ -77,7 +78,8 @@ def test_lifetime_out_of_range(tmp_path):
     assert too_short.get_json()["error"] == "lifetime_out_of_range"
     assert pending(app.config["settings"].spool_dir) == []
 
-    omitted = client.post("/v1/certs", json={"payload": _claim()})
+    _private, spki, _alg = app_key()
+    omitted = client.post("/v1/certs", json={"key": spki, "payload": _claim()})
     cert = omitted.get_json()
     assert omitted.status_code == 201
     assert cert["expiry"] - cert["start"] == 10
@@ -85,9 +87,11 @@ def test_lifetime_out_of_range(tmp_path):
     assert cert["payload"]["domain"] == "signed.example"
     assert cert["payload"]["until"] == _UNTIL
 
+    _private, capped_key, _alg = app_key()
     capped = client.post(
         "/v1/certs",
         json={
+            "key": capped_key,
             "lifetime": 10,
             "payload": _claim(cert=["age_21+"])
         },

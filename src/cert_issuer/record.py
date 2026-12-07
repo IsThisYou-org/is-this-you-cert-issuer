@@ -67,14 +67,15 @@ def key_ttl(lifetime: int) -> int:
     return KEY_TTL_SHORT
 
 
-def public_key_txt(public_key):
-    """TXT rdata for ``public_key``: issuer algorithm name, then base64 SPKI."""
+def public_key_txt(public_key, alg: Algorithm | None = None):
+    """TXT rdata for ``public_key``: algorithm name, then base64 SPKI."""
 
+    chosen = alg or ISSUER_ALG
     der = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     encoded = base64.b64encode(der).decode("ascii")
-    if len(ISSUER_ALG.name) > 255 or len(encoded) > 255:
+    if len(chosen.name) > 255 or len(encoded) > 255:
         raise ValueError("TXT character-string would exceed 255 bytes")
-    presentation = f'"{ISSUER_ALG.name}" "{encoded}"'
+    presentation = f'"{chosen.name}" "{encoded}"'
     return dns.rdata.from_text(
         dns.rdataclass.IN,
         dns.rdatatype.TXT,

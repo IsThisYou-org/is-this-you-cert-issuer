@@ -45,12 +45,14 @@ paths:
   /v1/certs:
     post:
       operationId: issueCert
-      summary: Sign a cert and publish its key
+      summary: Sign a cert and hold its key until ack
       description: |
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
-        The TXT record is at the Key FQDN.
+        The request `key` is the app's public key, standard base64 SPKI.
+        The response is the cert with no `sig`. The app adds `sig`.
+        The TXT is not published until `POST /v1/certs/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         `expiry` is the earlier of `start` plus `lifetime` and
@@ -74,8 +76,8 @@ paths:
         A bad signature is `dnssec_bogus`. A timeout or upstream failure
         is HTTP 503 `lookup_unavailable`, which is not a rejection.
 
-        Publication is asynchronous. The response comes back when the
-        spool file is written. The TXT record appears a moment later.
+        The response does not publish the key. `POST /v1/certs/ack`
+        writes the spool file. The TXT record appears a moment later.
       requestBody:
         required: true
         content:
@@ -97,11 +99,13 @@ paths:
                     label: Age
       responses:
         "201":
-          description: Signed cert. The key is queued for DNS.
+          description: |
+            The cert, with no `sig`. The key TXT is not published until
+            `/v1/certs/ack`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Cert"
+                $ref: "#/components/schemas/UnsignedCert"
         "400":
           description: The request was refused.
           content:
@@ -238,12 +242,13 @@ paths:
       responses:
         "201":
           description: |
-            New signed cert. `api` is the issuer's current `api`.
-            The new key is queued for DNS. This response is not a redirect.
+            The new cert, with no `sig`. `api` is the issuer's current
+            `api`. The old key is unchanged. The new key is published
+            only after `/v1/certs/ack`. This response is not a redirect.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Cert"
+                $ref: "#/components/schemas/UnsignedCert"
         "400":
           description: The refresh was refused. After `payload.until` the error is `contract_expired`.
           content:
@@ -286,6 +291,61 @@ paths:
           description: |
             The DNSSEC lookup did not complete. This is not a rejection
             of the cert.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/certs/ack:
+    post:
+      operationId: ackCert
+      summary: Publish a cert key after the app proves it holds it
+      description: |
+        Posted to this service with the signed cert. `pubkey` and `sig`
+        are a single-use key published under `payload.domain`, checked
+        with the same DNSSEC walk as refresh and revoke. Clients must
+        not follow a redirect. This operation never responds with one.
+
+        The issuer publishes a TXT only for a `<4x8>` id on its pending
+        list. The TXT is the one it stored at issue, not data from this
+        request. It checks `cert.sig` against that stored public key.
+        The request `sig` is raw `r || s` over the JCS of the body with
+        `sig` removed.
+
+        Success queues the TXT and drops the pending job. A repeat ack
+        for a key that is already published is the same success and does
+        not publish again. More than one hour after issue the error is
+        `ack_late` and the pending entry is removed. An id this server
+        did not issue is `ack_unknown`. The pending files are kept on
+        disk, so a restart can still publish a cert inside the hour.
+
+        The old key of a refresh is left as it is. Revoking a pending
+        cert drops the entry and does not publish it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AckRequest"
+      responses:
+        "200":
+          description: |
+            The key is queued, or it was already published.
+            This response is not a redirect.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pubkey]
+                properties:
+                  pubkey:
+                    type: string
+        "400":
+          description: |
+            The ack was refused. `ack_late` is past the hour.
+            `ack_unknown` is an id that is not pending.
+            `bad_signature` is the request signature.
+            `not_our_cert` is a cert signature that does not match the stored key.
           content:
             application/json:
               schema:
@@ -389,7 +449,7 @@ components:
     CertRequest:
       type: object
       additionalProperties: false
-      required: [payload]
+      required: [payload, key]
       description: |
         `payload` is required and is copied into the cert unchanged.
         `payload.domain` and `payload.until` are mandatory.
@@ -398,12 +458,18 @@ components:
         alg:
           type: string
           description: |
-            Optional. The client key's algorithm.
-            Absent, `ES384`, or `ES256` is accepted.
-            `ES256` is for a key held in phone hardware.
+            Optional. Algorithm of `key`.
+            Absent means `ES384`. `ES256` is for a key held in phone hardware.
             Any other value is rejected with error `unsupported_alg`.
             Not copied into the cert.
           examples: ["ES384", "ES256"]
+        key:
+          type: string
+          description: |
+            Required. Standard base64 of the SPKI DER the app generated.
+            The curve must match `alg`. Not copied into the cert.
+            The TXT published after ack carries this public key.
+          examples: ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"]
         lifetime:
           type: integer
           description: |
@@ -430,6 +496,43 @@ components:
           examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
+
+    UnsignedCert:
+      type: object
+      required: [pubkey, issuer, api, start, expiry, payload]
+      additionalProperties: false
+      description: |
+        Issue and refresh response. The app adds `sig` before ack.
+      properties:
+        pubkey:
+          $ref: "#/components/schemas/Cert/properties/pubkey"
+        issuer:
+          $ref: "#/components/schemas/Cert/properties/issuer"
+        api:
+          $ref: "#/components/schemas/Cert/properties/api"
+        start:
+          $ref: "#/components/schemas/Cert/properties/start"
+        expiry:
+          $ref: "#/components/schemas/Cert/properties/expiry"
+        payload:
+          $ref: "#/components/schemas/Payload"
+
+    AckRequest:
+      type: object
+      required: [cert, pubkey, sig]
+      additionalProperties: false
+      properties:
+        cert:
+          $ref: "#/components/schemas/Cert"
+        pubkey:
+          type: string
+          description: |
+            Relative name of a single-use key published under `payload.domain`.
+        sig:
+          type: string
+          description: |
+            Standard base64 of raw `r || s` over the JCS of this request
+            with `sig` removed. The algorithm is the one in that key's TXT.
 
     Cert:
       type: object
@@ -549,7 +652,7 @@ components:
     RefreshRequest:
       type: object
       additionalProperties: false
-      required: [cert, pubkey, sig]
+      required: [cert, pubkey, sig, key]
       description: |
         Sent directly to the `api` host in `cert`, path `/v1/certs/refresh`.
         Do not follow a redirect. The signature covers every field except `sig`,
@@ -575,6 +678,16 @@ components:
             Omitted means the configured default. Not copied into the new cert.
             `expiry` is still capped at `payload.until`.
           examples: [3600]
+        key:
+          type: string
+          description: |
+            Required. Standard base64 SPKI for the new cert.
+            Absent `alg` means ES384. Not copied into the cert.
+        alg:
+          type: string
+          description: |
+            Optional algorithm of `key`. Absent means `ES384`.
+            `ES256` or `ES384`. Not copied into the cert.
 
     RevokeRequest:
       type: object

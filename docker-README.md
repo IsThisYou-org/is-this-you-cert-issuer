@@ -27,6 +27,8 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
 
 `payload.domain` must be ASCII punycode and have a DS that validates from the IANA root, or from a Handshake TLD anchor. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
 
+The request includes `key`, standard base64 of the SPKI the app generated. The response is the cert, with no signature and no private key. The app adds `sig`. The TXT is not published until `POST /v1/certs/ack`, which is signed by a single-use key under `payload.domain` in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
+
 Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `MAX_LIFETIME` plus `REFRESH_GRACE`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`.
 
 ## Record

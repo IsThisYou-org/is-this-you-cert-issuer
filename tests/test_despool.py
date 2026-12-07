@@ -5,9 +5,9 @@ import dns.rdatatype
 import dns.update
 
 from cert_issuer.despool import fill_update, run_once
-from cert_issuer.issue import expired_key_name, issue_cert
+from cert_issuer.issue import expired_key_name
 from cert_issuer.spool import decode_job, submit
-from tests.helpers import claim, settings, signed_ds
+from tests.helpers import claim, issued, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -15,7 +15,7 @@ _NOW = 1_700_000_000
 def test_add_then_delete(tmp_path):
     grace = 5
     cfg = settings(tmp_path, refresh_grace=grace)
-    _cert, job = issue_cert({"lifetime": 10, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    _cert, job = issued({"lifetime": 10, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
     calls = []
 
@@ -42,7 +42,7 @@ def test_add_then_delete(tmp_path):
 
 def test_rename_is_one_update(tmp_path):
     cfg = settings(tmp_path, refresh_grace=30)
-    cert, job = issue_cert({"lifetime": 10, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    cert, job = issued({"lifetime": 10, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     decoded = decode_job(cfg.spool_dir / "job", job)
     update = dns.update.Update(dns.name.from_text(decoded.apex))
     fill_update(update, decoded, "rename")
@@ -62,7 +62,7 @@ def test_rename_is_one_update(tmp_path):
 
 def test_failed_add_stays_queued(tmp_path):
     cfg = settings(tmp_path)
-    _cert, job = issue_cert({"lifetime": 5, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    _cert, job = issued({"lifetime": 5, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
 
     def send(_job, _action):

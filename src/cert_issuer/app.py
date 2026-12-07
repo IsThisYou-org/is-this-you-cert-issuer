@@ -1,8 +1,9 @@
-"""HTTP API. One route signs a cert, one refreshes it, one reports health."""
+"""HTTP API. Issue and refresh sign a cert. Ack publishes its key."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import dns.message
@@ -12,16 +13,16 @@ import dns.rdatatype
 from flask import Flask, jsonify, request
 
 from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.issue import IssueError, issue_cert, refresh_cert, revoke_cert
+from cert_issuer.issue import IssueError, ack_cert, hold_for_ack, issue_cert, refresh_cert, revoke_cert, revoke_pending
 from dnssec_validator import DohClient
-from cert_issuer.spool import submit
 
 log = logging.getLogger("cert_issuer")
 
 
 def create_app(settings: Settings | None = None, spool_dir: Path | None = None, check_dns=None, lookup=None) -> Flask:
     settings = settings or Settings.load()
-    spool = spool_dir if spool_dir is not None else settings.spool_dir
+    if spool_dir is not None:
+        settings = replace(settings, spool_dir=spool_dir)
     dns_ok = check_dns if check_dns is not None else (lambda: _soa_ok(settings))
     resolve = lookup if lookup is not None else DohClient(settings.doh_api, timeout=8)
 
@@ -50,7 +51,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return failed
         try:
             cert, job = issue_cert(body, settings, lookup=resolve)
-            submit(spool, job)
+            hold_for_ack(settings, cert, job)
         except IssueError as exc:
             log.info("cert refused error=%s", exc.error)
             return jsonify(error=exc.error, message=exc.message), exc.status
@@ -68,7 +69,7 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return failed
         try:
             cert, job = refresh_cert(body, settings, lookup=resolve)
-            submit(spool, job)
+            hold_for_ack(settings, cert, job)
         except IssueError as exc:
             log.info("refresh refused error=%s", exc.error)
             return jsonify(error=exc.error, message=exc.message), exc.status
@@ -78,6 +79,23 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         log.info("cert refreshed pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
         return jsonify(cert), 201
 
+    @app.post("/v1/certs/ack")
+    def acknowledge():
+        # No redirect. The app posts here directly.
+        body, failed = _json_body()
+        if failed is not None:
+            return failed
+        try:
+            result = ack_cert(body, settings, lookup=resolve)
+        except IssueError as exc:
+            log.info("ack refused error=%s", exc.error)
+            return jsonify(error=exc.error, message=exc.message), exc.status
+        except ValueError as exc:
+            log.info("ack refused error=bad_request")
+            return jsonify(error="bad_request", message=str(exc)), 400
+        log.info("cert acked pubkey=%s", result["pubkey"])
+        return jsonify(result), 200
+
     @app.post("/v1/certs/revoke")
     def revoke():
         # No redirect. Callers must not follow one, and this view does not send one.
@@ -85,7 +103,9 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         if failed is not None:
             return failed
         try:
-            result = revoke_cert(body, settings, lookup=resolve)
+            result = revoke_pending(body, settings, lookup=resolve)
+            if result is None:
+                result = revoke_cert(body, settings, lookup=resolve)
         except IssueError as exc:
             log.info("revoke refused error=%s", exc.error)
             return jsonify(error=exc.error, message=exc.message), exc.status
