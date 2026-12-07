@@ -161,7 +161,7 @@ def test_list_field_list_is_kept(tmp_path):
 
 def test_txt_ttl_follows_final_lifetime(tmp_path):
     wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
-    for lifetime, ttl in ((86399, 60), (86400, 3600)):
+    for lifetime, ttl in ((86399, 60), (86400, 300)):
         _cert, job = _issue(tmp_path, _body(lifetime=lifetime), **wide)
         decoded = decode_job(Path("job"), job)
         assert decoded.expires_at - _NOW == lifetime

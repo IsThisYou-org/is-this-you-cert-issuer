@@ -283,9 +283,10 @@ paths:
         it uses at expiry. The issuer may delete a key TXT at any time.
         Whoever deletes it, verifiers can keep the old TXT until its TTL
         expires: 60 seconds when `expiry` minus `start` is under 86400
-        seconds, otherwise 3600 seconds (up to an hour for a cert of a
-        day or longer). A negative answer is then cached for the SOA TTL,
-        300 seconds.
+        seconds, otherwise 300 seconds. A cert of a day or longer therefore
+        takes at most 5 minutes to be seen as revoked. A short-lived cert
+        takes at most 60 seconds. A negative answer is then cached for the
+        SOA TTL, also 300 seconds.
 
         If the key is already gone, the error is `cert_key_invalid`.
       requestBody:

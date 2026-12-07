@@ -53,9 +53,9 @@ ALGORITHMS = {
 ISSUER_ALG = ALGORITHMS["ES384"]
 
 # TXT TTL from the cert's final lifetime (expiry minus start). Not configurable.
-# A verifier still checks expiry. The TTL only affects how fast an early delete is seen.
+# The long value matches SOA_TTL so positive and negative caching are both 5 minutes.
 KEY_TTL_SHORT = 60
-KEY_TTL_LONG = 3600
+KEY_TTL_LONG = 300
 KEY_TTL_LONG_LIFETIME = 86400
 
 
