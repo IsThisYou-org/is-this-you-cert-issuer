@@ -15,8 +15,12 @@ rdata wire). ``submit`` and ``pending`` follow the same file protocol
 file.
 
 dns-host treats one file as a whole zone. This issuer puts only the new
-TXT RRset in ``document``. The de-spooler adds that RRset, then deletes
-it at ``expires_at``.
+TXT RRset in ``document``. ``expires_at`` is when that name is finally
+deleted: for a cert, ``expiry`` plus ``REFRESH_GRACE``. ``document``
+also carries ``rename_at`` (the cert ``expiry``), ``live_name``, and
+``expired`` (the same TXT at the ``exp-`` name). At ``rename_at`` the
+de-spooler deletes the live name and adds ``expired`` in one update.
+Revoke sets ``expires_at`` to 0.
 """
 
 from __future__ import annotations
@@ -119,8 +123,9 @@ def submit(spool_dir: Path, payload: bytes) -> Path:
 def queue_delete(directories, owner: str) -> int:
     """Mark every job for ``owner`` expired so the de-spooler deletes it.
 
-    The de-spooler removes a key when ``expires_at`` has passed, with the
-    same RFC 2136 delete it uses at expiry. ``0`` is already in the past.
+    ``owner`` is the cert's Key FQDN. A job matches on that live name
+    and on the ``exp-`` name. ``expires_at`` of 0 is already in the past,
+    so the next pass deletes whichever of the two names is published.
     Returns how many job files were updated.
     """
 
@@ -136,21 +141,37 @@ def queue_delete(directories, owner: str) -> int:
                 job = decode_job(path, path.read_bytes())
             except (OSError, ValueError):
                 continue
-            names = [str(item.get("name", "")) for item in job.document.get("rrsets", [])]
-            if not any(_same_owner(item, wanted) for item in names):
+            if not any(_same_owner(item, wanted) for item in _job_names(job.document)):
                 continue
-            payload = encode_job(
-                apex=job.apex,
-                serial=job.serial,
-                expires_at=0,
-                parent_zone=job.parent_zone,
-                soa=job.soa,
-                soa_ttl=job.soa_ttl,
-                document=job.document,
-            )
-            _replace(path, payload)
+            replace_job(path, job, expires_at=0)
             updated += 1
     return updated
+
+
+def replace_job(path: Path, job: SpoolJob, *, document: dict | None = None, expires_at: int | None = None) -> None:
+    """Rewrite one spool file in place. The replacement is a complete file."""
+
+    payload = encode_job(
+        apex=job.apex,
+        serial=job.serial,
+        expires_at=job.expires_at if expires_at is None else expires_at,
+        parent_zone=job.parent_zone,
+        soa=job.soa,
+        soa_ttl=job.soa_ttl,
+        document=job.document if document is None else document,
+    )
+    _replace(path, payload)
+
+
+def _job_names(document: dict) -> list[str]:
+    names = [str(item.get("name", "")) for item in document.get("rrsets", [])]
+    live = document.get("live_name")
+    if isinstance(live, str):
+        names.append(live)
+    expired = document.get("expired")
+    if isinstance(expired, dict) and isinstance(expired.get("name"), str):
+        names.append(expired["name"])
+    return names
 
 
 def _same_owner(stored: str, wanted) -> bool:

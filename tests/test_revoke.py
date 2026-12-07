@@ -41,7 +41,7 @@ def test_revoke_queues_the_expiry_delete(tmp_path):
             return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
-    result = revoke_cert(_request(user, user_name, cert), cfg, lookup=lookup)
+    result = revoke_cert(_request(user, user_name, cert), cfg, lookup=lookup, now=_NOW)
     assert result == {"pubkey": cert["pubkey"]}
     stored = decode_job(pending(cfg.spool_dir)[0], pending(cfg.spool_dir)[0].read_bytes())
     assert stored.expires_at == 0
@@ -53,7 +53,7 @@ def test_revoke_queues_the_expiry_delete(tmp_path):
 
     run_once(cfg.spool_dir, cfg.live_dir, send, now=_NOW)
     assert calls == ["add", "delete"]
-    assert list(cfg.live_dir.iterdir()) == []
+    assert not cfg.live_dir.exists() or list(cfg.live_dir.iterdir()) == []
 
 
 def test_revoke_of_a_missing_key_is_refused(tmp_path):
@@ -70,7 +70,7 @@ def test_revoke_of_a_missing_key_is_refused(tmp_path):
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
-        revoke_cert(_request(user, user_name, cert), cfg, lookup=lookup)
+        revoke_cert(_request(user, user_name, cert), cfg, lookup=lookup, now=_NOW)
     assert caught.value.status == 400
     assert caught.value.error == "cert_key_invalid"
     assert path.read_bytes() == before
@@ -78,10 +78,11 @@ def test_revoke_of_a_missing_key_is_refused(tmp_path):
 
 def test_revoke_http_is_not_a_redirect(tmp_path):
     cfg = settings(tmp_path)
-    cert, job = issue_cert({"payload": claim(now=_NOW, until=4_000_000_000)}, cfg, now=_NOW, lookup=signed_ds)
+    issued = 4_000_000_000 - 10_000
+    cert, job = issue_cert({"payload": claim(now=issued, until=4_000_000_000)}, cfg, now=issued, lookup=signed_ds)
     submit(cfg.spool_dir, job)
     user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", _NOW)
+    user_name = generate("user.example", issued)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
     def lookup(name, rrtype):

@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from cert_issuer.config import ConfigError
+from cert_issuer.config import DEFAULT_REFRESH_GRACE, ConfigError
 from cert_issuer.issue import IssueError, api_url, full_key_name, issue_cert, refresh_url
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import verify
@@ -97,7 +97,7 @@ def test_expiry_is_the_server_default(tmp_path):
     assert cert["payload"]["until"] == _NOW + 1_000_000
     assert cert["payload"]["cert"] == ["age_21+"]
     decoded = decode_job(Path("job"), job)
-    assert decoded.expires_at == cert["expiry"]
+    assert decoded.expires_at == cert["expiry"] + DEFAULT_REFRESH_GRACE
 
     with pytest.raises(IssueError) as caught:
         _issue(tmp_path, {})
@@ -164,7 +164,7 @@ def test_txt_ttl_follows_final_lifetime(tmp_path):
     for lifetime, ttl in ((86399, 60), (86400, 300)):
         _cert, job = _issue(tmp_path, _body(lifetime=lifetime), **wide)
         decoded = decode_job(Path("job"), job)
-        assert decoded.expires_at - _NOW == lifetime
+        assert decoded.expires_at - _NOW == lifetime + DEFAULT_REFRESH_GRACE
         assert decoded.document["rrsets"][0]["ttl"] == ttl
 
 
@@ -213,6 +213,20 @@ def test_server_id_is_relative_to_issuer(tmp_path, monkeypatch):
         Settings.load()
 
     monkeypatch.setenv("DOH_API", "https://api.isthisyou.org")
+    assert Settings.load().refresh_grace == DEFAULT_REFRESH_GRACE
+    monkeypatch.setenv("REFRESH_GRACE", "60")
+    assert Settings.load().refresh_grace == 60
+    monkeypatch.setenv("REFRESH_GRACE", "0")
+    assert Settings.load().refresh_grace == 0
+    monkeypatch.setenv("REFRESH_GRACE", "nope")
+    with pytest.raises(ConfigError):
+        Settings.load()
+    monkeypatch.setenv("REFRESH_GRACE", str(366 * 86400 + 1))
+    with pytest.raises(ConfigError) as caught:
+        Settings.load()
+    assert "REFRESH_GRACE" in str(caught.value)
+    monkeypatch.setenv("REFRESH_GRACE", str(DEFAULT_REFRESH_GRACE))
+
     monkeypatch.setenv("ISSUER", "example.com.")
     monkeypatch.setenv("SERVER_ID", "iss1")
     with pytest.raises(ConfigError) as caught:
@@ -354,13 +368,13 @@ def test_contract_end_caps_expiry(tmp_path):
     assert cert["payload"]["until"] == later
     assert cert["payload"]["domain"] == "signed.example"
     assert cert["payload"]["cert"] == ["age_13-15"]
-    assert decode_job(Path("job"), job).expires_at == cert["expiry"]
+    assert decode_job(Path("job"), job).expires_at == cert["expiry"] + DEFAULT_REFRESH_GRACE
 
     sooner = _NOW + 10
     cert, job = _issue(tmp_path, _body(lifetime=100, payload=claim(now=_NOW, until=sooner)), **wide)
     assert cert["expiry"] == sooner
     assert cert["payload"]["until"] == sooner
-    assert decode_job(Path("job"), job).expires_at == sooner
+    assert decode_job(Path("job"), job).expires_at == sooner + DEFAULT_REFRESH_GRACE
 
     exact = _NOW + 100
     cert, _job = _issue(tmp_path, _body(lifetime=100, payload=claim(now=_NOW, until=exact)), **wide)
@@ -475,7 +489,7 @@ def test_tamper_fails(tmp_path):
 
 def _public_key_from_job(job: bytes, pubkey: str, expiry: int):
     decoded = decode_job(Path("job"), job)
-    assert decoded.expires_at == expiry
+    assert decoded.expires_at == expiry + DEFAULT_REFRESH_GRACE
     item = decoded.document["rrsets"][0]
     assert item["type"] == "TXT"
     assert item["ttl"] == key_ttl(expiry - _NOW)

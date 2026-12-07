@@ -12,11 +12,19 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
 
 from cert_issuer.app import create_app
-from cert_issuer.issue import IssueError, full_key_name, issue_cert, refresh_cert
+from cert_issuer.despool import run_once
+from cert_issuer.issue import (
+    IssueError,
+    expired_key_name,
+    full_key_name,
+    issue_cert,
+    refresh_cert,
+    revoke_cert,
+)
 from cert_issuer.jcs import canonicalize
 from cert_issuer.names import generate
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, public_key_txt
-from cert_issuer.spool import decode_job
+from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
 from tests.helpers import claim, settings, signed_ds
 
@@ -44,7 +52,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     def lookup(name, rrtype):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
-        if name == full_key_name(cert["pubkey"], cert["issuer"]):
+        if name in (full_key_name(cert["pubkey"], cert["issuer"]), expired_key_name(cert["pubkey"], cert["issuer"])):
             return _rows(public_key_txt(issuer_key))
         if name == f"{user_name}.{domain}":
             return _rows(_user_txt(user.public_key()))
@@ -64,12 +72,190 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     assert refreshed["payload"]["domain"] == "signed.example"
     assert refreshed["payload"]["until"] == _NOW + 1_000_000
     assert "reqid" not in refreshed
-    assert decode_job(Path("job"), new_job).expires_at == refreshed["expiry"]
+    assert decode_job(Path("job"), new_job).expires_at == refreshed["expiry"] + cfg.refresh_grace
 
     request = _request(user, user_name, cert, lifetime=100)
     capped, _job = refresh_cert(request, cfg, now=_NOW + 1_000_000 - 5, lookup=lookup)
     assert capped["expiry"] == cert["payload"]["until"]
     assert capped["api"] == "api"
+
+
+def test_refresh_before_expiry_reads_the_live_name(tmp_path):
+    cfg = settings(tmp_path, refresh_grace=80)
+    cert, job = issue_cert({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    seen = []
+    refresh_cert(
+        _request(user, user_name, cert, lifetime=30),
+        cfg,
+        now=cert["expiry"] - 1,
+        lookup=_asking(seen, cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
+    )
+    live = full_key_name(cert["pubkey"], cert["issuer"])
+    assert live in seen
+    assert expired_key_name(cert["pubkey"], cert["issuer"]) not in seen
+
+
+def test_refresh_just_after_expiry_reads_the_expired_name(tmp_path):
+    grace = 80
+    cfg = settings(tmp_path, refresh_grace=grace, default_lifetime=30)
+    until = _NOW + 200
+    cert, job = issue_cert(
+        {
+            "lifetime": 40,
+            "payload": claim(now=_NOW, until=until)
+        },
+        cfg,
+        now=_NOW,
+        lookup=signed_ds,
+    )
+    assert cert["expiry"] == _NOW + 40
+    assert decode_job(Path("job"), job).expires_at == cert["expiry"] + grace
+    assert decode_job(Path("job"), job).document["expired"]["name"].startswith("exp-")
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    seen = []
+    expired = expired_key_name(cert["pubkey"], cert["issuer"])
+    refreshed, new_job = refresh_cert(
+        _request(user, user_name, cert, lifetime=30),
+        cfg,
+        now=cert["expiry"] + 1,
+        lookup=_asking(seen, cert, job, user, user_name, expired),
+    )
+    assert expired in seen
+    assert full_key_name(cert["pubkey"], cert["issuer"]) not in seen
+    assert refreshed["start"] == cert["expiry"] + 1
+    assert refreshed["expiry"] == refreshed["start"] + 30
+    assert refreshed["expiry"] < until
+    assert refreshed["payload"] == cert["payload"]
+    assert decode_job(Path("job"), new_job).expires_at == refreshed["expiry"] + grace
+
+
+def test_refresh_of_an_expired_cert_ignores_the_live_name(tmp_path):
+    cfg = settings(tmp_path, refresh_grace=80)
+    cert, job = issue_cert({"lifetime": 40, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    live = full_key_name(cert["pubkey"], cert["issuer"])
+    with pytest.raises(IssueError) as caught:
+        refresh_cert(
+            _request(user, user_name, cert),
+            cfg,
+            now=cert["expiry"] + 1,
+            lookup=_asking([], cert, job, user, user_name, live),
+        )
+    assert caught.value.status == 400
+    assert caught.value.error == "cert_key_invalid"
+
+
+def test_refresh_after_grace_is_refused(tmp_path):
+    grace = 50
+    cfg = settings(tmp_path, refresh_grace=grace)
+    cert, _job = issue_cert(
+        {
+            "lifetime": 40,
+            "payload": claim(now=_NOW, until=_NOW + 10_000)
+        },
+        cfg,
+        now=_NOW,
+        lookup=signed_ds,
+    )
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+
+    def gone(_name, _rrtype):
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    with pytest.raises(IssueError) as caught:
+        refresh_cert(
+            _request(user, user_name, cert),
+            cfg,
+            now=cert["expiry"] + grace + 1,
+            lookup=gone,
+        )
+    assert caught.value.status == 400
+    assert caught.value.error == "cert_key_invalid"
+
+
+def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
+    grace = 100
+    cfg = settings(tmp_path, refresh_grace=grace)
+    cert, job = issue_cert(
+        {
+            "lifetime": 40,
+            "payload": claim(now=_NOW, until=_NOW + 10_000)
+        },
+        cfg,
+        now=_NOW,
+        lookup=signed_ds,
+    )
+    submit(cfg.spool_dir, job)
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    seen = []
+    result = revoke_cert(
+        _request(user, user_name, cert),
+        cfg,
+        lookup=_asking(seen, cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
+        now=cert["expiry"] - 5,
+    )
+    assert result == {"pubkey": cert["pubkey"]}
+    assert full_key_name(cert["pubkey"], cert["issuer"]) in seen
+    stored = decode_job(pending(cfg.spool_dir)[0], pending(cfg.spool_dir)[0].read_bytes())
+    assert stored.expires_at == 0
+
+    calls = []
+
+    def send(_spooled, action):
+        calls.append(action)
+
+    run_once(cfg.spool_dir, cfg.live_dir, send, now=cert["expiry"] - 5)
+    assert calls == ["add", "delete"]
+
+    def gone(_name, _rrtype):
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    with pytest.raises(IssueError) as caught:
+        refresh_cert(_request(user, user_name, cert), cfg, now=cert["expiry"] + 1, lookup=gone)
+    assert caught.value.status == 400
+    assert caught.value.error == "cert_key_invalid"
+
+
+def test_revoke_during_grace_reads_the_expired_name(tmp_path):
+    grace = 100
+    cfg = settings(tmp_path, refresh_grace=grace)
+    cert, job = issue_cert(
+        {
+            "lifetime": 40,
+            "payload": claim(now=_NOW, until=_NOW + 10_000)
+        },
+        cfg,
+        now=_NOW,
+        lookup=signed_ds,
+    )
+    submit(cfg.spool_dir, job)
+
+    def send(_spooled, _action):
+        return None
+
+    run_once(cfg.spool_dir, cfg.live_dir, send, now=_NOW)
+    run_once(cfg.spool_dir, cfg.live_dir, send, now=cert["expiry"])
+    user = ec.generate_private_key(ec.SECP256R1())
+    user_name = generate("user.example", _NOW)
+    seen = []
+    expired = expired_key_name(cert["pubkey"], cert["issuer"])
+    result = revoke_cert(
+        _request(user, user_name, cert),
+        cfg,
+        lookup=_asking(seen, cert, job, user, user_name, expired),
+        now=cert["expiry"] + 1,
+    )
+    assert result == {"pubkey": cert["pubkey"]}
+    assert seen[0] == expired
+    live_path = next(cfg.live_dir.iterdir())
+    stored = decode_job(live_path, live_path.read_bytes())
+    assert stored.expires_at == 0
 
 
 def test_refresh_after_until_is_refused(tmp_path):
@@ -152,17 +338,18 @@ def test_a_cert_from_somewhere_else_is_refused(tmp_path):
 
 def test_refresh_http_is_not_a_redirect(tmp_path):
     cfg = settings(tmp_path)
+    issued = 4_000_000_000 - 10_000
     cert, job = issue_cert(
         {
             "api": "shop",
-            "payload": claim(now=_NOW, until=4_000_000_000)
+            "payload": claim(now=issued, until=4_000_000_000)
         },
         cfg,
-        now=_NOW,
+        now=issued,
         lookup=signed_ds,
     )
     user = ec.generate_private_key(ec.SECP256R1())
-    user_name = generate("user.example", _NOW)
+    user_name = generate("user.example", issued)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
     domain = cert["payload"]["domain"]
 
@@ -204,11 +391,35 @@ def _sign(private_key, alg, obj) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def _issuer_only(cert, job):
+def _asking(seen, cert, job, user, user_name, issuer_name):
+    """Lookup that publishes the issuer key only at ``issuer_name``."""
+
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
+    domain = cert["payload"]["domain"]
 
     def lookup(name, rrtype):
-        if name == full_key_name(cert["pubkey"], cert["issuer"]) and rrtype == "TXT":
+        if rrtype == "TXT":
+            seen.append(name)
+        if rrtype == "DS":
+            return signed_ds(name, rrtype)
+        if name == issuer_name:
+            return _rows(public_key_txt(issuer_key))
+        if name == f"{user_name}.{domain}":
+            return _rows(_user_txt(user.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    return lookup
+
+
+def _issuer_only(cert, job):
+    issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
+    names = {
+        full_key_name(cert["pubkey"], cert["issuer"]),
+        expired_key_name(cert["pubkey"], cert["issuer"]),
+    }
+
+    def lookup(name, rrtype):
+        if name in names and rrtype == "TXT":
             return _rows(public_key_txt(issuer_key))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 

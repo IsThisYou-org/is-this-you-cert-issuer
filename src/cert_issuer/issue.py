@@ -108,10 +108,17 @@ def refresh_cert(
     The payload is copied. ``api`` is the issuer's current value, not the
     value in the old cert. The client posts here directly and does not
     follow a redirect. This route never answers with one.
+
+    An expired cert is accepted while the ``exp-`` key TXT is still
+    published (until ``expiry`` plus ``REFRESH_GRACE``) and while now is
+    before ``payload.until``. Before ``expiry`` the key is read at the
+    Key FQDN. At and after ``expiry`` it is read at the ``exp-`` name.
+    After ``until`` the error is ``contract_expired``. Once the key is
+    gone, including after revoke, the error is ``cert_key_invalid``.
     """
 
-    old, resolve = _presented_cert(body, settings, lookup, _REFRESH_FIELDS)
     start = _clock(now)
+    old, resolve = _presented_cert(body, settings, lookup, _REFRESH_FIELDS, start)
     until = _until(old["payload"], start)
     _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
     lifetime = _lifetime(body, settings)
@@ -125,14 +132,22 @@ def refresh_cert(
     )
 
 
-def revoke_cert(body: object, settings: Settings, lookup: Lookup | None = None) -> dict:
-    """Queue deletion of the cert's key TXT.
+def revoke_cert(
+    body: object,
+    settings: Settings,
+    lookup: Lookup | None = None,
+    now: int | None = None,
+) -> dict:
+    """Queue deletion of whichever key name is published.
 
-    Authentication matches refresh. The de-spooler then deletes the TXT
-    by the same path it uses at expiry. There is no new cert and no request id.
+    Authentication matches refresh, including the live name before
+    ``expiry`` and the ``exp-`` name after it. The de-spooler then
+    deletes both names immediately. There is no new cert and no request
+    id. A revoked cert cannot be refreshed.
     """
 
-    old, resolve = _presented_cert(body, settings, lookup, _REVOKE_FIELDS)
+    start = _clock(now)
+    old, resolve = _presented_cert(body, settings, lookup, _REVOKE_FIELDS, start)
     _verify_user(body, _user_key_name(body["pubkey"], old["payload"]["domain"]), resolve)
     full = full_key_name(old["pubkey"], settings.issuer)
     if queue_delete((settings.spool_dir, settings.live_dir), full) == 0:
@@ -140,7 +155,7 @@ def revoke_cert(body: object, settings: Settings, lookup: Lookup | None = None) 
     return {"pubkey": old["pubkey"]}
 
 
-def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset) -> tuple[dict, object]:
+def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset, now: int) -> tuple[dict, object]:
     """The old cert, after it has been checked as one this server issued."""
 
     if not isinstance(body, dict):
@@ -154,13 +169,48 @@ def _presented_cert(body: object, settings: Settings, lookup, allowed: frozenset
     if not isinstance(body["sig"], str) or body["sig"] == "":
         raise IssueError(400, "bad_request", "sig must be standard base64")
     resolve = _lookup(settings, lookup)
-    return _old_cert(body["cert"], settings, resolve), resolve
+    return _old_cert(body["cert"], settings, resolve, now), resolve
 
 
 def full_key_name(pubkey: str, issuer: str) -> str:
     """Return the Key FQDN."""
 
     return f"{pubkey}.{issuer}"
+
+
+def expired_key_name(pubkey: str, issuer: str) -> str:
+    """Key FQDN during the refresh grace.
+
+    The first label gains the prefix ``exp-``. Any server-id labels stay
+    where they are. ``<4x8>.iss1.example.com`` becomes
+    ``exp-<4x8>.iss1.example.com``.
+    """
+
+    return _prefix_first_label(full_key_name(pubkey, issuer), "exp-")
+
+
+def published_key_name(pubkey: str, issuer: str, expiry: int, now: int) -> str:
+    """Name where the key TXT is published at ``now``.
+
+    Before ``expiry`` that is the Key FQDN. At and after ``expiry`` it is
+    the ``exp-`` name, until the grace period deletes it.
+    """
+
+    if now >= expiry:
+        return expired_key_name(pubkey, issuer)
+    return full_key_name(pubkey, issuer)
+
+
+def _prefix_first_label(name: str, prefix: str) -> str:
+    dotted = name.endswith(".")
+    text = name[:-1] if dotted else name
+    first, dot, rest = text.partition(".")
+    renamed = prefix + first
+    if dot:
+        renamed = f"{renamed}.{rest}"
+    if dotted:
+        renamed += "."
+    return renamed
 
 
 def api_url(api: str, issuer: str) -> str:
@@ -360,7 +410,7 @@ def _check_lists(payload: dict) -> None:
             raise IssueError(400, "not_a_list", f"{name} must be a list of strings")
 
 
-def _old_cert(cert: object, settings: Settings, lookup) -> dict:
+def _old_cert(cert: object, settings: Settings, lookup, now: int) -> dict:
     """The presented cert, after its signature has been checked."""
 
     if not isinstance(cert, dict) or not isinstance(cert.get("sig"), str):
@@ -370,7 +420,10 @@ def _old_cert(cert: object, settings: Settings, lookup) -> dict:
     if not isinstance(cert.get("api"), str) or not isinstance(cert.get("payload"), dict):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     start = cert.get("start")
+    expiry = cert.get("expiry")
     if isinstance(start, bool) or not isinstance(start, int):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    if isinstance(expiry, bool) or not isinstance(expiry, int):
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     pubkey = cert["pubkey"]
     label, dot, rest = pubkey.partition(".")
@@ -383,7 +436,7 @@ def _old_cert(cert: object, settings: Settings, lookup) -> dict:
         raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
     signed = dict(cert)
     signature = signed.pop("sig")
-    full = full_key_name(pubkey, settings.issuer)
+    full = published_key_name(pubkey, settings.issuer, expiry, now)
     try:
         _verify_issuer_key(signed, signature, full, lookup)
     except (TypeError, ValueError) as exc:
@@ -534,20 +587,27 @@ def _sign(private_key, data: bytes) -> str:
 def _job(settings: Settings, pubkey: str, rdata, start: int, expiry: int) -> bytes:
     wire = base64.b64encode(rdata.to_wire()).decode("ascii")
     apex = absolute_text(settings.zone)
+    ttl = key_ttl(expiry - start)
+    kind = dns.rdatatype.to_text(dns.rdatatype.TXT)
+    live = {
+        "name": absolute_text(pubkey),
+        "type": kind,
+        "ttl": ttl,
+        "wire": [wire],
+    }
+    expired = dict(live)
+    expired["name"] = absolute_text(_prefix_first_label(pubkey, "exp-"))
     document = {
-        "apex":
-        apex,
-        "rrsets": [{
-            "name": absolute_text(pubkey),
-            "type": dns.rdatatype.to_text(dns.rdatatype.TXT),
-            "ttl": key_ttl(expiry - start),
-            "wire": [wire],
-        }],
+        "apex": apex,
+        "rrsets": [live],
+        "live_name": live["name"],
+        "rename_at": expiry,
+        "expired": expired,
     }
     return encode_job(
         apex=apex,
         serial=start,
-        expires_at=expiry,
+        expires_at=expiry + settings.refresh_grace,
         parent_zone=parent_text(settings.zone),
         soa=soa_text(settings.zone, start),
         soa_ttl=SOA_TTL,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the container, sign a cert, check the TXT, then watch it expire.
+"""Run the container, sign a cert, check the TXT, then watch the grace end.
 
 The signature check uses the SPKI from Knot, not a key the issuer kept.
 """
@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from cert_issuer.client import post_json  # noqa: E402
-from cert_issuer.issue import api_url, full_key_name  # noqa: E402
+from cert_issuer.issue import api_url, expired_key_name, full_key_name  # noqa: E402
 from cert_issuer.jcs import canonicalize  # noqa: E402
 from cert_issuer.names import generate, verify  # noqa: E402
 
@@ -43,6 +43,8 @@ ISSUER = "example.com"
 SERVER_ID = "iss1"
 ZONE = f"{SERVER_ID}.{ISSUER}"
 LIFETIME = 25
+# Long enough that the exp- name is still published when the checks start. The default is 30 days.
+GRACE = 120
 DOMAIN = "iana.org"
 UNSIGNED = "wikipedia.org"
 HANDSHAKE = "james.webmail"
@@ -78,7 +80,9 @@ def main() -> None:
         _expect_refresh_refused(http_port, certs[0][0])
         _expect_revoke_refused(http_port, certs[0][0])
         for cert, full in certs:
-            _wait_gone(dns_port, full, cert["expiry"])
+            _moved_at_expiry(dns_port, full, expired_key_name(cert["pubkey"], cert["issuer"]), cert["expiry"])
+        for cert, _full in certs:
+            _wait_gone(dns_port, expired_key_name(cert["pubkey"], cert["issuer"]), cert["expiry"] + GRACE)
     except Exception:
         logs = _logs()
         raise
@@ -113,6 +117,8 @@ def _run() -> None:
         f"SERVER_ID={SERVER_ID}",
         "-e",
         "MIN_LIFETIME=1",
+        "-e",
+        f"REFRESH_GRACE={GRACE}",
         "-e",
         "SYSLOG_STDOUT=Y",
         "-e",
@@ -298,10 +304,29 @@ def _verify(cert: dict, strings: list[str]) -> None:
         raise SystemExit("signature did not verify against the TXT key") from exc
 
 
-def _wait_gone(port: int, owner: str, expiry: int) -> None:
-    deadline = max(expiry, int(time.time())) + 15
+def _moved_at_expiry(port: int, owner: str, grace_name: str, expiry: int) -> None:
+    """After expiry the cert name is NXDOMAIN and the exp- name has the TXT."""
+
+    while time.time() + 0.2 < expiry:
+        time.sleep(0.2)
+    deadline = time.time() + 20
     while time.time() < deadline:
-        if time.time() + 0.2 < expiry:
+        try:
+            live_gone = _nxdomain(port, owner)
+            moved = _txt(port, grace_name)
+        except Exception:
+            time.sleep(0.3)
+            continue
+        if live_gone and moved is not None:
+            return
+        time.sleep(0.3)
+    raise SystemExit(f"TXT for {owner} was not moved to {grace_name} at expiry\n{_logs()}")
+
+
+def _wait_gone(port: int, owner: str, delete_at: int) -> None:
+    deadline = max(delete_at, int(time.time())) + 15
+    while time.time() < deadline:
+        if time.time() + 0.2 < delete_at:
             time.sleep(0.5)
             continue
         try:
@@ -312,7 +337,7 @@ def _wait_gone(port: int, owner: str, expiry: int) -> None:
         if gone:
             return
         time.sleep(0.5)
-    raise SystemExit(f"TXT for {owner} was still present after expiry\n{_logs()}")
+    raise SystemExit(f"TXT for {owner} was still present after the refresh grace\n{_logs()}")
 
 
 def _nxdomain(port: int, owner: str) -> bool:

@@ -21,6 +21,10 @@ DEFAULT_LIFETIME = 90 * 86400
 DEFAULT_MAX_LIFETIME = 90 * 86400
 LIFETIME_CEILING = 366 * 86400
 
+# How long the key TXT stays published after the cert's expiry, so a
+# holder can still refresh. Revoke deletes the key immediately.
+DEFAULT_REFRESH_GRACE = 30 * 86400
+
 HTTP_PORT = 8080
 DNS_PORT = 53
 MAX_BODY_BYTES = 8192
@@ -65,6 +69,7 @@ class Settings:
     notify: tuple[NotifyTarget, ...] = ()
     allow_transfer: tuple[str, ...] = ()
     doh_api: str = DEFAULT_DOH_API
+    refresh_grace: int = DEFAULT_REFRESH_GRACE
 
     @property
     def api(self) -> str:
@@ -105,6 +110,9 @@ class Settings:
             raise ConfigError(f"MAX_LIFETIME must be from {minimum} to {LIFETIME_CEILING} seconds")
         if default < minimum or default > maximum:
             raise ConfigError("DEFAULT_LIFETIME must be from MIN_LIFETIME to MAX_LIFETIME")
+        grace = _seconds("REFRESH_GRACE", DEFAULT_REFRESH_GRACE)
+        if grace > LIFETIME_CEILING:
+            raise ConfigError(f"REFRESH_GRACE must be from 0 to {LIFETIME_CEILING} seconds")
         return cls(
             issuer=issuer,
             server_id=server_id,
@@ -114,6 +122,7 @@ class Settings:
             notify=parse_notify(os.environ.get("NOTIFY", "")),
             allow_transfer=parse_allow_transfer(os.environ.get("ALLOW_TRANSFER", "")),
             doh_api=_doh_api(_optional("DOH_API", DEFAULT_DOH_API)),
+            refresh_grace=grace,
         )
 
 

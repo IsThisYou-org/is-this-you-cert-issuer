@@ -3,6 +3,7 @@
 import base64
 import json
 
+from cert_issuer.config import DEFAULT_REFRESH_GRACE
 from cert_issuer.issue import issue_cert
 from cert_issuer.spool import MAGIC, decode_job, encode_job, pending, submit
 from tests.helpers import claim, settings, signed_ds
@@ -26,7 +27,12 @@ def test_magic_and_compact_sorted_json(tmp_path):
         assert field in payload
     assert payload["apex"] == "iss1.example.com."
     assert payload["parent_zone"] == "example.com."
-    assert payload["expires_at"] == 1_700_000_015
+    assert payload["expires_at"] == 1_700_000_015 + DEFAULT_REFRESH_GRACE
+    assert payload["document"]["rename_at"] == 1_700_000_015
+    live = payload["document"]["rrsets"][0]["name"]
+    expired = payload["document"]["expired"]["name"]
+    assert expired == "exp-" + live
+    assert expired.split(".", 1)[1] == live.split(".", 1)[1]
     assert payload["serial"] == 1_700_000_000
     assert payload["soa_ttl"] == 300
     document = payload["document"]

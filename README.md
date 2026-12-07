@@ -6,7 +6,7 @@ The issuer adds its own fields, signs the document with a new key, and returns t
 
 The public half of the key is published in DNS. Anyone can check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
 
-When the cert expires, the key is deleted. A signed NXDOMAIN means the cert is expired or pulled.
+When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `REFRESH_GRACE` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
 
 The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out the bracketed part when `SERVER_ID` is unset. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
 
@@ -98,7 +98,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
 | 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
-| 400 | `cert_key_invalid` | The cert's key is not published under a validated chain. A key deleted at `expiry` cannot be refreshed. |
+| 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
 | 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under `payload.domain`. |
 | 400 | `bad_signature` | The refresh signature does not verify under that key. |
 | 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, or `payload.until` is not a whole number. |
@@ -130,21 +130,25 @@ The user's key is a TXT at `pubkey` + `.` + `payload.domain`. The same walk vali
 
 The issuer checks, and keeps no record of the cert:
 
-1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key still published at the Key FQDN. That TXT must validate under DNSSEC.
+1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `REFRESH_GRACE`. The TXT must validate under DNSSEC.
 2. The request signature validates under `payload.domain`, as above.
-3. `start` is before `payload.until`.
+3. `start` is before `payload.until`. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published.
 
-It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until`. The old key stays until its own `expiry`. It is not deleted early.
+It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until`. Refresh does not delete the old key. Revoke deletes it immediately, and a revoked cert cannot be refreshed.
 
-A refresh after `until` is HTTP 400 `contract_expired`.
+A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Looking up the name in the cert after `expiry` returns NXDOMAIN. The `exp-` name exists only so the holder can refresh.
 
-If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least the configured `MAX_LIFETIME` seconds. Certs already issued still name the old endpoint until they expire or are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
+If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least `MAX_LIFETIME` plus `REFRESH_GRACE` seconds. Certs already issued still name the old endpoint until the grace period ends or they are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
 
 `src/cert_issuer/client.py` is the reference POST. It does not follow redirects.
 
 ## Revocation
 
-The issuer may delete a cert's key TXT at any time. Expiry is one such delete. A holder can ask for another. Whoever deletes the key, a verifier still treats the cert as live until that TXT has expired from its cache. The key TXT TTL is the maximum delay: 60 seconds when the final lifetime, `expiry` minus `start`, is under 86400 seconds, and 300 seconds otherwise. A cert of a day or longer therefore takes at most 5 minutes to be seen as revoked. A short-lived cert takes at most 60 seconds. After the name is gone, a negative answer is cached for the SOA TTL, which is also 300 seconds.
+Revocation deletes the key TXT immediately. The issuer may revoke at any time, and a holder can ask as well. The delete removes whichever name is published: the Key FQDN before `expiry`, or the `exp-` name during the grace period. One update deletes both, so a revoke at the moment of the rename still clears the key. A revoked cert cannot be refreshed.
+
+The ordinary expiry path is different. At `expiry` the live name is deleted and the `exp-` name is added. That name stays until `expiry` plus `REFRESH_GRACE`.
+
+A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Whoever deletes a name, a verifier can still see the old TXT until it has expired from cache. The key TXT TTL is the maximum delay after an immediate delete: 60 seconds when the final lifetime, `expiry` minus `start`, is under 86400 seconds, and 300 seconds otherwise. A cert of a day or longer therefore takes at most 5 minutes to be seen as revoked. A short-lived cert takes at most 60 seconds. After the name is gone, a negative answer is cached for the SOA TTL, which is also 300 seconds.
 
 ### Asking for a delete
 
@@ -158,7 +162,7 @@ The body is the same proof as refresh, without `lifetime`:
 | `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. |
 | `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. |
 
-There is no `reqid`. The checks are the ones refresh uses for the old cert and the user key. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the TXT by the same path it uses at expiry. If that key is already gone, the error is `cert_key_invalid`.
+There is no `reqid`. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. If the name for this moment is already gone, the error is `cert_key_invalid`.
 
 ## Signed bytes
 
@@ -190,9 +194,16 @@ The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not 
 
 The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
 
-The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. Verifiers still check `expiry`. How long a deletion takes to be seen is under Revocation.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. The `exp-` name uses that same TTL. How long a deletion takes to be seen is under Revocation.
 
-The record is removed at `expiry`, or sooner when the key is deleted.
+## Key lifecycle
+
+1. Until `expiry`, the TXT is at the Key FQDN: `<4x8>[.SERVER_ID].ISSUER`.
+2. At `expiry`, one DNS UPDATE deletes that name and adds the same TXT at `exp-<4x8>[.SERVER_ID].ISSUER`. Only the first label changes. A verifier that looks up the cert's key name gets NXDOMAIN. The cert is expired. Refresh and revoke read the `exp-` name.
+3. At `expiry` plus `REFRESH_GRACE`, the `exp-` name is deleted.
+4. Revoke deletes whichever of those two names is published, immediately. A revoked cert cannot be refreshed.
+
+Verifiers MUST check `expiry`. A published key, including the `exp-` name, is not proof the cert is still valid.
 
 ## Names
 
@@ -269,6 +280,7 @@ You should see `"ES384"` and the base64 key.
 | `NOTIFY` | unset | Secondaries to notify on each change. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
 | `ALLOW_TRANSFER` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
 | `DOH_API` | `https://api.isthisyou.org` | Base URL of the JSON DoH API. DS and key lookups are `{DOH_API}?name=&type=&do=1`. |
+| `REFRESH_GRACE` | `2592000` (30 days) | Seconds the `exp-` key TXT stays published after `expiry`. Whole seconds, from 0 to 366 days. Revoke ignores this and deletes immediately. |
 
 Separate list items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 
@@ -296,7 +308,7 @@ Alpine 3.24. Read-only root. `/run` and `/tmp` are `/dev/shm`. Data is `/opt/dat
 | Process | Role |
 | --- | --- |
 | Knot | Authoritative for the server zone. Unsigned. |
-| de-spooler | Reads spool jobs. Updates Knot. Deletes keys at `expiry`. |
+| de-spooler | Reads spool jobs. Updates Knot. At `expiry`, moves the TXT to the `exp-` name. Deletes that name after `REFRESH_GRACE`, or immediately on revoke. |
 | gunicorn | The HTTP API. |
 
 Knot accepts updates only from `127.0.0.1` and only with a TSIG key.
@@ -320,7 +332,7 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 `document.rrsets[]` has `name`, `type`, `ttl`, and `wire` (base64 of the rdata).
 
-dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. The de-spooler adds that TXT, then deletes it at `expires_at`.
+dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `REFRESH_GRACE`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. Revoke sets `expires_at` to 0.
 
 SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30.
 

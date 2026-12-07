@@ -29,6 +29,14 @@ info:
     `ES384` or `ES256` (phone hardware keys). Both live in the
     `ALGORITHMS` table in `src/cert_issuer/record.py`.
 
+    Verifiers MUST check `expiry` and MUST NOT treat a published key
+    as proof the cert is still valid. At `expiry` one DNS update deletes
+    the key at the cert's name and adds the same TXT at `exp-` plus that
+    first label. It stays for `REFRESH_GRACE` seconds (30 days by default)
+    so the holder can refresh, then it is deleted. A lookup of the name
+    in the cert is NXDOMAIN after `expiry`. Revocation deletes whichever
+    of the two names is published, immediately.
+
 servers:
   - url: http://127.0.0.1:8080
     description: Container HTTP port. TLS is ended by a shedder in front.
@@ -46,7 +54,11 @@ paths:
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         `expiry` is the earlier of `start` plus `lifetime` and
-        `payload.until`.
+        `payload.until`. At `expiry` the key TXT moves from the cert's
+        name to the `exp-` name. That name is removed at `expiry` plus
+        `REFRESH_GRACE`, unless the cert is revoked, which deletes
+        whichever name is published immediately. Verifiers MUST check
+        `expiry`. A published key is not proof the cert is still valid.
 
         `payload.domain` must be ASCII punycode. It is decoded with
         IDNA2008 and, if that rejects the name, with the builtin IDNA
@@ -175,16 +187,30 @@ paths:
         DNSSEC walk, that the request signature validates under
         `payload.domain`, and that now is before `payload.until`.
 
+        Before `expiry` the issuer reads the key at the cert's name.
+        At and after `expiry` it reads `exp-` plus that first label,
+        which is published until `expiry` plus `REFRESH_GRACE`. An
+        expired cert is accepted while that TXT is still there and now
+        is before `payload.until`. After `payload.until` the error is
+        `contract_expired`. After the name for this moment is gone,
+        including when the grace period ends and when the cert was
+        revoked, the error is `cert_key_invalid`. A revoked cert cannot
+        be refreshed. A lookup of the cert's own key name is NXDOMAIN
+        after `expiry`.
+
         The new cert has a new single-use `pubkey`, the same payload,
         and the issuer's current `api`. `expiry` is the new `start`
-        plus `lifetime`, and not after `payload.until`.
+        plus `lifetime`, and not after `payload.until`. Verifiers MUST
+        check `expiry` and MUST NOT treat a published key as proof the
+        cert is still valid.
 
         There is no `reqid`. The cert `pubkey` names the cert.
 
         If the issuer changes the `api` it writes into certs, it must
-        keep each previous `api` endpoint serving this operation for at
-        least `MAX_LIFETIME` seconds. Certs already issued still name
-        the old endpoint until they expire or are refreshed.
+        keep each previous `api` endpoint serving this operation for
+        `MAX_LIFETIME` plus `REFRESH_GRACE` seconds. Certs already
+        issued still name the old endpoint until the grace period ends
+        or they are refreshed.
       requestBody:
         required: true
         content:
@@ -279,14 +305,21 @@ paths:
         published at `payload.domain`. There is no `lifetime` and no
         `reqid`. No new cert is issued.
 
-        On success the de-spooler deletes the key TXT by the same path
-        it uses at expiry. The issuer may delete a key TXT at any time.
-        Whoever deletes it, verifiers can keep the old TXT until its TTL
-        expires: 60 seconds when `expiry` minus `start` is under 86400
-        seconds, otherwise 300 seconds. A cert of a day or longer therefore
-        takes at most 5 minutes to be seen as revoked. A short-lived cert
-        takes at most 60 seconds. A negative answer is then cached for the
-        SOA TTL, also 300 seconds.
+        Revocation deletes the key TXT immediately: the cert's name
+        before `expiry`, or the `exp-` name during the grace period.
+        One update deletes both, so a revoke during the rename still
+        clears the key. The scheduled delete of the `exp-` name at
+        `expiry` plus `REFRESH_GRACE` does not apply. A revoked cert
+        cannot be refreshed.
+
+        Verifiers MUST check `expiry` and MUST NOT treat a published key
+        as proof the cert is still valid. After an immediate delete,
+        verifiers can keep the old TXT until its TTL expires: 60 seconds
+        when `expiry` minus `start` is under 86400 seconds, otherwise
+        300 seconds. A cert of a day or longer therefore takes at most
+        5 minutes to be seen as revoked. A short-lived cert takes at
+        most 60 seconds. A negative answer is then cached for the SOA
+        TTL, also 300 seconds.
 
         If the key is already gone, the error is `cert_key_invalid`.
       requestBody:
@@ -428,7 +461,7 @@ components:
             On issue, the signed value is the client's string, or `api` when the client omitted it.
             On refresh, the signed value is the issuer's current `api`.
             If that value changes, the previous endpoint must keep serving refreshes
-            for at least the configured `MAX_LIFETIME` seconds.
+            for `MAX_LIFETIME` plus `REFRESH_GRACE` seconds.
           examples: ["api", "https://api.example.com"]
         start:
           type: integer
@@ -436,7 +469,11 @@ components:
         expiry:
           type: integer
           description: |
-            Unix time, seconds, when the DNS key is removed.
+            Unix time, seconds, when the cert stops being valid.
+            Verifiers MUST check this and MUST NOT treat a published
+            key as proof of validity. At this time the key moves to
+            the `exp-` name. That name stays until this time plus
+            `REFRESH_GRACE`, unless the cert is revoked.
             `start` plus the accepted lifetime, or `payload.until`
             when that contract end is sooner.
         payload:
