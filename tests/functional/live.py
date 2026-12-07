@@ -452,7 +452,7 @@ def _expect_revoke_refused(port: int, cert: dict) -> None:
     )
     if 300 <= status < 400:
         raise SystemExit(f"revoke answered with a redirect: {status} {body!r}")
-    if status != 400 or not isinstance(body, dict) or body.get("error") != "cert_key_invalid":
+    if status != 400 or not isinstance(body, dict) or body.get("error") != "user_key_not_signed":
         raise SystemExit(f"revoke was not refused: {status} {body!r}\n{_logs()}")
 
 
