@@ -6,3 +6,4 @@ cryptography>=42
 dnspython>=2.6
 flask>=3.0
 idna>=3.0
+PyYAML>=6.0

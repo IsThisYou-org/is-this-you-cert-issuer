@@ -4,7 +4,7 @@ Signs a small JSON cert with a one-time P-384 key.
 
 Publishes the public key as a DNS TXT record. Knot serves the zone unsigned. A DNSSEC proxy in front can sign the answers.
 
-The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out the bracketed part when `SERVER_ID` is unset. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+The Key FQDN is `<4x8 key id>` + [`.` + `server_id`] + `.` + `issuer`. Leave out the bracketed part when `server_id` is empty. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.server_id]`, for example `<4x8>.iss1`.
 
 ## Run
 
@@ -12,10 +12,10 @@ The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out
 docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
   -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
-  -e ISSUER=example.com \
-  -e SERVER_ID=iss1 \
   is-this-you-cert-issuer
 ```
+
+Write `/opt/data/etc/config.yaml` on that volume before the first start. `issuer` is required. `etc/config.yaml.example` lists the other keys, all of which have defaults.
 
 HTTP is port 8080. Put TLS in front.
 
@@ -25,11 +25,11 @@ curl -s -X POST http://127.0.0.1:8080/v1/certs \
   -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
 
-`payload.domain` must be ASCII punycode and have a DS that validates from the IANA root, or from a Handshake TLD anchor. `payload.until` is the contract end, Unix seconds. `expiry` is not after that.
+A payload with a non-empty `cert` list must include `payload.domain` and `payload.until`. `domain` is ASCII punycode and must have a DS that validates from the IANA root, or from a Handshake TLD anchor. `until` is the contract end in Unix seconds. `expiry` is not after that. When `cert` is absent or empty, `domain` and `until` are optional and an omitted `lifetime` is one hour.
 
-The request includes `key`, standard base64 of the SPKI the app generated. The response is the cert, with no signature and no private key. The app adds `sig`. The TXT is not published until `POST /v1/certs/ack`, which is signed by a single-use key under `payload.domain` in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
+The response is the cert, including `sig`. The issuer generated that ES384 key, signed with it, and dropped the private key. It is not stored or returned. The TXT is not published until `POST /v1/certs/ack`, a Signed Object whose key is published under `issuer`, in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
 
-Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `MAX_LIFETIME` plus `REFRESH_GRACE`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`.
+Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `max_lifetime` plus `refresh_grace`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`. The old key stays until the new cert is acked. That ack deletes the old name and the `exp-` name and adds the new key in one update. If the ack never arrives, the old cert carries on. A refresh also checks the domain's RDAP registration date. If it is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. A failed RDAP lookup does not stop the refresh. `color`, when sent, must be `#RRGGBB`. `permit` is only allowed when `cert` is a non-empty list. Otherwise the error is `permit_without_certs`.
 
 ## Record
 
@@ -39,27 +39,30 @@ TXT at the Key FQDN. Two strings:
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). The issuer signs with P-384. A request `alg` may be `ES384` or `ES256`.
+`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). Every signature is ES384, P-384, SHA-384, algorithm 14. Ack, refresh, and revoke are Signed Objects: `pubkey`, `issuer`, `start`, `expiry` (at most one hour after `start`), `payload`, and `sig`. `issuer` is the domain the holder's key is published under.
 
-The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `REFRESH_GRACE` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect. A revoked cert cannot be refreshed.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `refresh_grace` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect. A revoked cert cannot be refreshed.
 
 ## Config
 
-| Variable | Default |
-| --- | --- |
-| `ISSUER` | `example.com` |
-| `SERVER_ID` | unset. Relative to `ISSUER`. `iss1` is the zone `iss1.example.com`. |
-| `MIN_LIFETIME` | `60` |
-| `MAX_LIFETIME` | `7776000` (90 days) |
-| `DEFAULT_LIFETIME` | `7776000` (90 days) |
-| `SYSLOG_STDOUT` | unset. `Y` logs to stdout. |
-| `SYSLOG_SERVER` | unset. Host to send syslog to. |
-| `NOTIFY` | unset. Secondaries to notify. Each may also AXFR/IXFR. |
-| `ALLOW_TRANSFER` | unset. Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
-| `DOH_API` | `https://api.isthisyou.org`. JSON DoH base URL for the DS lookup. |
-| `REFRESH_GRACE` | `2592000` (30 days). How long the `exp-` TXT stays after `expiry`. 0 to 366 days. Revoke deletes immediately. |
+`/opt/data/etc/config.yaml`. `issuer` is required. Every other key uses its default when omitted. A missing `issuer` or a bad file is logged to syslog and start-up stops.
 
-If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
+| Key | Default |
+| --- | --- |
+| `issuer` | required. The domain this server controls. |
+| `server_id` | empty. Relative to `issuer`. Empty means the zone is `issuer`. `iss1` is the zone `iss1.example.com`. |
+| `min_lifetime` | `60` |
+| `max_lifetime` | `7776000` (90 days) |
+| `cert_default_lifetime` | `7776000` (90 days). Omitted `lifetime` when `payload.cert` is a non-empty list. |
+| `non_cert_default_lifetime` | `3600` (1 hour). Omitted `lifetime` when `cert` is absent or empty. |
+| `refresh_grace` | `2592000` (30 days). How long the `exp-` TXT stays after `expiry`. 0 to 366 days. Revoke deletes immediately. |
+| `notify` | unset. Secondaries to notify. Each may also AXFR/IXFR. |
+| `allow_transfer` | unset. Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
+| `doh_api` | `https://api.isthisyou.org`. JSON DoH base URL for the DS lookup. |
+
+If `notify` and `allow_transfer` are both unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
+
+`SYSLOG_STDOUT=Y` logs to stdout. `SYSLOG_SERVER` is a host to send syslog to. Both are environment variables, read before Python starts. If neither is set, logs go to `/opt/data/log/messages`.
 
 Data volume: `/opt/data`.
 

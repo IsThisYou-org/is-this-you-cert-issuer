@@ -4,9 +4,9 @@ A client sends a small JSON document.
 
 The app generates the key. The issuer receives only the public half, assigns the cert fields, and returns that cert with no signature. The app signs it. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
 
-When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `REFRESH_GRACE` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
+When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `refresh_grace` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
 
-The Key FQDN is `<4x8 key id>` + [`.` + `SERVER_ID`] + `.` + `ISSUER`. Leave out the bracketed part when `SERVER_ID` is unset. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`.
+The Key FQDN is `<4x8 key id>` + [`.` + `server_id`] + `.` + `issuer`. Leave out the bracketed part when `server_id` is empty. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.server_id]`, for example `<4x8>.iss1`.
 
 ## API
 
@@ -23,36 +23,38 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | Field | Required | What happens |
 | --- | --- | --- |
 | `payload` | yes | The client's data. Copied into the cert unchanged, apart from the checks below. |
-| `alg` | no | Algorithm of `key`. Absent means `ES384`. `ES256` is for a key in phone hardware. Anything else is HTTP 400, error `unsupported_alg`. Not copied into the cert. |
-| `key` | yes | Standard base64 of the SPKI DER for the key the app generated. The curve must match `alg`. Not copied into the cert. The TXT published after ack is this public key. |
-| `lifetime` | no | Seconds the cert should live. Absent means 90 days. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. |
+| `lifetime` | no | Seconds the document should live. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. When omitted, a payload with a non-empty `cert` list uses `cert_default_lifetime` (90 days). An absent or empty `cert` list uses `non_cert_default_lifetime` (1 hour). |
 | `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
 
-`payload` must include `domain`, `until`, and `cert`.
+`payload.domain` is required only when `payload.cert` is a non-empty list. An `info` request, with no cert list, may omit it.
 
 `payload.domain` is the domain the cert is issued to. It must be ASCII punycode, not raw UTF-8. Labels are letters, digits, and hyphens, 1 to 63 characters, and the whole name is at most 253 characters. A trailing dot is rejected. The dot is not treated as a relative or absolute marker.
 
 The name is decoded with IDNA2008 (`idna.decode`). If that rejects it, Python's builtin IDNA codec is used (`name.encode("utf-8").decode("idna")`). Emoji names such as `xn--qei` (heart) and `xn--e28h` (grinning face) take that second path. The decoded name is encoded back the same way (`idna.encode`, then `text.encode("idna")`). The result must match the submitted name, ignoring case, so `xn--Bcher-kva` is accepted and kept as sent. If it does not match, the error is HTTP 400 `bad_domain` and the message says the name is not in canonical form. `xn--qei9934e` (heart plus U+FE0F) is rejected that way. A name that does not decode is also `bad_domain`.
 
-The issuer then validates a DS for that name with the same DNSSEC walk as [is-this-you-dns-host](https://github.com/IsThisYou-org/is-this-you-dns-host) (`docs/validation.md`). The JSON DoH API (`DOH_API`, default `https://api.isthisyou.org`) is only a fetcher. Its `AD` bit is not used. Queries are `rd=0` and `do=1`. The ICANN walk starts from the IANA root KSKs (tags 20326 and 38696) and reads the root from the public root servers via `servers=`. A Handshake TLD is an NXDOMAIN there; its DS and NS are then read with no `servers` parameter and trusted as the anchor. A validated DS means the domain is signed. A proved missing DS, or a name that does not exist, is HTTP 400 `domain_not_signed`. A signature that does not validate is HTTP 400 `dnssec_bogus`. A timeout or an upstream failure is HTTP 503 `lookup_unavailable`. That is not a rejection of the domain.
+The issuer then validates a DS for that name with the same DNSSEC walk as [is-this-you-dns-host](https://github.com/IsThisYou-org/is-this-you-dns-host) (`docs/validation.md`). The JSON DoH API (`doh_api`, default `https://api.isthisyou.org`) is only a fetcher. Its `AD` bit is not used. Queries are `rd=0` and `do=1`. The ICANN walk starts from the IANA root KSKs (tags 20326 and 38696) and reads the root from the public root servers via `servers=`. A Handshake TLD is an NXDOMAIN there; its DS and NS are then read with no `servers` parameter and trusted as the anchor. A validated DS means the domain is signed. A proved missing DS, or a name that does not exist, is HTTP 400 `domain_not_signed`. A signature that does not validate is HTTP 400 `dnssec_bogus`. A timeout or an upstream failure is HTTP 503 `lookup_unavailable`. That is not a rejection of the domain.
 
-`payload.until` is the contract end, Unix seconds, a whole number, and it must be after `start`. The issuer does not change that value. If it is not after `start`, the answer is HTTP 400 `contract_expired`. `expiry` is `start` plus `lifetime`, and not after `payload.until`. A cert may be shorter than the requested lifetime when the contract end is sooner. Only `MIN_LIFETIME` and `MAX_LIFETIME` bound the requested lifetime.
+A payload with a non-empty `cert` list is a cert. `payload.until` is then required. It is the contract end, Unix seconds, a whole number, and it must be after `start`. The issuer does not change that value. If it is not after `start`, the answer is HTTP 400 `contract_expired`. If it is absent, the answer is HTTP 400 `missing_until`.
+
+If `cert` is absent or an empty list, `until` is optional. When it is present the same checks apply, and it still caps `expiry`.
+
+`expiry` is `start` plus `lifetime`, and not after `payload.until` when that is set. A document may be shorter than the requested lifetime when the contract end is sooner. Only `min_lifetime` and `max_lifetime` bound an explicit `lifetime`. Refresh copies `payload` unchanged, so the same rule picks the default lifetime.
 
 Fields inside `payload`:
 
 | Field | Required | What it means |
 | --- | --- | --- |
-| `domain` | yes | Domain the cert is issued to. ASCII punycode. See above. |
-| `until` | yes | Contract end, Unix seconds. Must be after `start`. |
-| `cert` | yes | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. |
-| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
-| `color` | no | Display only. The spelling is `color`. Copied unchanged. |
+| `domain` | when `cert` is a non-empty list | Domain the cert is issued to. ASCII punycode. See above. Optional when `cert` is absent or empty. When it is present it is checked the same way. |
+| `until` | when `cert` is a non-empty list | Contract end, Unix seconds. Must be after `start`. Optional when `cert` is absent or empty. |
+| `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
+| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Only on a request whose `cert` list is non-empty. Otherwise HTTP 400 `permit_without_certs`. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
+| `color` | no | Display only. When present it must be `#RRGGBB`. Anything else is HTTP 400. The value is copied unchanged. |
 | `label` | no | Display only. Copied unchanged. |
 
-`cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `cert` must list at least one type. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
+`cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
 
 ```json
-{"alg":"ES256","lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
+{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
 ```
 
 In this age example, `permit` `["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
@@ -69,15 +71,15 @@ HTTP 201. JSON object.
 
 | Field | Meaning |
 | --- | --- |
-| `pubkey` | `<4x8>[.SERVER_ID]`, for example `<4x8>.iss1`. |
+| `pubkey` | `<4x8>[.server_id]`, for example `<4x8>.iss1`. |
 | `issuer` | Says who is issuing the cert. Mostly for users, and so sites can decide which issuers' certs they will accept. Maybe a website at that domain, otherwise RDAP for the registrant, or a TXT record at the zone apex. Nothing is mandatory. |
 | `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. On issue, the signed value is the one you sent, or `api` when you omitted it. On refresh, it is the issuer's current `api`. |
 | `start` | Unix time, seconds. |
-| `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until`. |
-| `payload` | Your payload, unchanged. `domain` and `until` are always present. |
-| `sig` | The signature. See below. |
+| `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until` when that is set. |
+| `payload` | Your payload, unchanged. `domain` is present when the request was a cert. |
+| `sig` | The issuer's ES384 signature over the other fields. See below. |
 
-The TXT record shows up a moment later. The response is sent when the publish job is queued.
+The issuer generated the key, signed this cert, and dropped the private key. It is not in the response. The TXT is not published until ack.
 
 ### Errors
 
@@ -85,50 +87,57 @@ JSON: `{"error": "...", "message": "..."}`
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `unsupported_alg` | `alg` is set and is not `ES256` or `ES384`. |
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
-| 400 | `missing_domain` | `payload.domain` is absent. |
-| 400 | `missing_until` | `payload.until` is absent. |
-| 400 | `missing_cert` | `payload.cert` is absent or empty. |
+| 400 | `missing_domain` | `payload.cert` is a non-empty list and `payload.domain` is absent. |
+| 400 | `missing_until` | `payload.cert` is a non-empty list and `payload.until` is absent. |
 | 400 | `bad_domain` | `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form. |
 | 400 | `domain_not_signed` | The chain proves there is no DS, or the name does not exist. |
 | 400 | `dnssec_bogus` | A DNSSEC signature on the chain did not validate. |
 | 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
 | 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
+| 400 | `permit_without_certs` | `permit` is present and `cert` is absent or empty. |
 | 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
 | 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
-| 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under `payload.domain`. |
+| 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under the Signed Object's `issuer`. |
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, or `payload.until` is not a whole number. |
+| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, `payload.color` not `#RRGGBB`, or `payload.until` is not a whole number. |
+| 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 | 503 | `lookup_unavailable` | The DNSSEC lookup did not complete. The domain was not rejected. |
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
 
-The HTTP body is the cert. It has no `sig`. The app adds `sig`, standard base64 of raw `r || s` over the JCS of the cert with `sig` left out, using the key whose public half it sent. The TXT is not in DNS yet.
+The HTTP body is the cert, including `sig`. The issuer made that signature with a fresh ES384 key and then dropped the private key. The phone never sends or holds the cert key. The TXT is not in DNS yet.
 
 ### Ack
 
 `POST /v1/certs/ack`
 
-The app posts the signed cert back. Authentication is the same as refresh and revoke: a single-use key published under `payload.domain`, checked with the DNSSEC walk. The body is:
+The app posts a Signed Object. Refresh and revoke use the same object. The phone generates it. The signature is ES384. The fields are:
 
 | Field | Required | What it is |
 | --- | --- | --- |
-| `cert` | yes | The cert from issue or refresh, plus `sig` from the app's key. |
-| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. The first label is a 4×8 id. |
-| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. The algorithm is the one in that key's TXT, `ES256` or `ES384`. |
+| `pubkey` | yes | Relative name of one of the holder's single-use keys. The first label is a 4×8 id. |
+| `issuer` | yes | Domain that key is published under. When the cert has `payload.domain`, this is that domain. |
+| `start` | yes | Unix seconds. |
+| `expiry` | yes | Unix seconds, at most one hour after `start`. A longer window, or an `expiry` that is not still ahead, is refused. |
+| `payload` | yes | What this request needs. For ack, `cert`: the signed cert this server returned. |
+| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this object with `sig` left out. |
 
-There is no `lifetime` and no request id. Clients must not follow a redirect. This service does not send one.
+```json
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700000000,"expiry":1700003600,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+```
+
+The user's key is a TXT at `pubkey` + `.` + `issuer`. The same walk validates that TXT. There is no `lifetime` on an ack, and no request id. Clients must not follow a redirect. This service does not send one.
 
 The issuer publishes a key only when its `<4x8>` id is on the pending list it wrote at issue time. The TXT bytes are the ones it stored then, not bytes from the request. It checks that the cert is the one it returned and that `cert.sig` matches the stored public key. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, the TXT is queued, and the pending job is dropped. A repeat ack for a key that is already published is the same 200 and does not publish a second copy.
 
 The deadline is one hour from issue. It is fixed in code, not a config option. After that the ack is HTTP 400 `ack_late` and the pending entry is removed. Entries older than an hour are also removed when another cert is issued, so the list empties itself. The list is files under `/opt/data/pending`, one per key id, so a restart still has the certs that have not been acked and have not gone past the hour.
 
-A refresh does not change the old key. That key stays published under the usual expiry and `exp-` rules. The new key is a new pending id and goes into DNS only when its own ack arrives. Revoking a cert that is still pending drops that entry and does not publish it. Revoking a published cert is unchanged.
+Until the new cert is acked, the old key stays where it is: the live name before `expiry`, or the `exp-` name after it. Ack of a refresh is one zone update that deletes both of those names and adds the new key. The pending file records the old `pubkey` in `replaces`. If that ack never arrives, the pending entry is dropped after an hour and the old cert carries on. If the old key is already gone, because the grace period ended or it was revoked, the ack only publishes the new key. Revoking a cert that is still pending drops that entry and does not publish it. Revoking a published cert is unchanged.
 
 ### Refresh
 
@@ -138,30 +147,28 @@ The app refreshes by posting straight to the `api` endpoint named in the cert it
 
 Clients must not follow an HTTP redirect. A redirect is a failed refresh. This service never answers a refresh with a redirect.
 
-The body is JSON:
+The body is the same Signed Object as ack. `payload.cert` is the old signed cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default. The issuer generates the new cert key. The request has no `key`.
 
-| Field | Required | What it is |
-| --- | --- | --- |
-| `cert` | yes | The old signed cert, including `sig`. |
-| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. The first label is a 4×8 id. Further labels are a server id under that domain. |
-| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. The algorithm is the one in the key's TXT, `ES256` or `ES384`. |
-| `lifetime` | no | Same min and max as issue. Omitted means the configured default. |
+```json
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
+```
 
 There is no `reqid`. The cert's `pubkey` names it.
 
-The user's key is a TXT at `pubkey` + `.` + `payload.domain`. The same walk validates that TXT. It has the same two character-strings as an issuer key.
+The user's key is a TXT at `pubkey` + `.` + `issuer`. The same walk validates that TXT. It has the same two character-strings as an issuer key.
 
 The issuer checks, and keeps no record of the cert:
 
-1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `REFRESH_GRACE`. The TXT must validate under DNSSEC.
-2. The request signature validates under `payload.domain`, as above.
-3. `start` is before `payload.until`. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published.
+1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `refresh_grace`. The TXT must validate under DNSSEC.
+2. The request signature validates under `issuer`, as above. When the cert has `payload.domain`, `issuer` is that domain.
+3. When `payload.until` is set, `start` is before it. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published. A payload with no `until` has no contract end.
+4. When `payload.domain` is set, its RDAP `registration` event is read. The server comes from the IANA bootstrap file at `https://data.iana.org/rdap/dns.json`. If that date is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. If the TLD has no RDAP server, the response has no registration event, or the lookup fails or times out (5 seconds), the refresh continues and a warning is logged.
 
-It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until`. Refresh does not delete the old key. Revoke deletes it immediately, and a revoked cert cannot be refreshed.
+It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. The old key stays published until the new cert is acked. That ack removes it, including the `exp-` name if the key has already moved. Revoke deletes a published key immediately, and a revoked cert cannot be refreshed.
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Looking up the name in the cert after `expiry` returns NXDOMAIN. The `exp-` name exists only so the holder can refresh.
 
-If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least `MAX_LIFETIME` plus `REFRESH_GRACE` seconds. Certs already issued still name the old endpoint until the grace period ends or they are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
+If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least `max_lifetime` plus `refresh_grace` seconds. Certs already issued still name the old endpoint until the grace period ends or they are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
 
 `src/cert_issuer/client.py` is the reference POST. It does not follow redirects.
 
@@ -169,7 +176,7 @@ If the issuer changes the `api` it writes into certs, it must keep every previou
 
 Revocation deletes the key TXT immediately. The issuer may revoke at any time, and a holder can ask as well. The delete removes whichever name is published: the Key FQDN before `expiry`, or the `exp-` name during the grace period. One update deletes both, so a revoke at the moment of the rename still clears the key. A revoked cert cannot be refreshed.
 
-The ordinary expiry path is different. At `expiry` the live name is deleted and the `exp-` name is added. That name stays until `expiry` plus `REFRESH_GRACE`.
+The ordinary expiry path is different. At `expiry` the live name is deleted and the `exp-` name is added. That name stays until `expiry` plus `refresh_grace`.
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Whoever deletes a name, a verifier can still see the old TXT until it has expired from cache. The key TXT TTL is the maximum delay after an immediate delete: 60 seconds when the final lifetime, `expiry` minus `start`, is under 86400 seconds, and 300 seconds otherwise. A cert of a day or longer therefore takes at most 5 minutes to be seen as revoked. A short-lived cert takes at most 60 seconds. After the name is gone, a negative answer is cached for the SOA TTL, which is also 300 seconds.
 
@@ -177,13 +184,11 @@ A verifier MUST check `expiry` and MUST NOT treat a published key as proof the c
 
 `POST /v1/certs/revoke` on the `api` host named in the cert. Send it there directly. A redirect is a failed revoke. This service does not answer with one.
 
-The body is the same proof as refresh, without `lifetime`:
+The body is the same Signed Object as ack. `payload` holds only `cert`. There is no `key` and no `lifetime`.
 
-| Field | Required | What it is |
-| --- | --- | --- |
-| `cert` | yes | The signed cert, including `sig`. |
-| `pubkey` | yes | Relative name of one of the user's single-use keys published under `payload.domain`. |
-| `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this request with `sig` left out. |
+```json
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+```
 
 There is no `reqid`. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. If the name for this moment is already gone, the error is `cert_key_invalid`.
 
@@ -199,7 +204,7 @@ The decoded bytes are raw `r || s`. `r` is 48 bytes. `s` is 48 bytes. Both are b
 
 That is the JWS ES384 encoding (RFC 7518). It is not DER.
 
-The published key and `cert.sig` use `alg` from the request. Absent `alg` means ES384, P-384, SHA-384. `ES256` is P-256, SHA-256.
+Every signature is ES384, P-384, SHA-384, algorithm 14. The issuer signs the cert. The phone signs ack, refresh, and revoke.
 
 ## DNS record
 
@@ -211,19 +216,19 @@ Two character-strings:
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`ES384` is the JOSE name (RFC 7518).
+`ES384` is the JOSE name (RFC 7518), algorithm 14.
 
 The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not the raw point. It is not base64url.
 
-The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. Add or drop a row there to change which client algorithms are accepted, or which algorithm the issuer signs with.
+The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. That table has one row, ES384.
 
 The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. The `exp-` name uses that same TTL. How long a deletion takes to be seen is under Revocation.
 
 ## Key lifecycle
 
-1. Until `expiry`, the TXT is at the Key FQDN: `<4x8>[.SERVER_ID].ISSUER`.
-2. At `expiry`, one DNS UPDATE deletes that name and adds the same TXT at `exp-<4x8>[.SERVER_ID].ISSUER`. Only the first label changes. A verifier that looks up the cert's key name gets NXDOMAIN. The cert is expired. Refresh and revoke read the `exp-` name.
-3. At `expiry` plus `REFRESH_GRACE`, the `exp-` name is deleted.
+1. Until `expiry`, the TXT is at the Key FQDN: `<4x8>[.server_id].issuer`.
+2. At `expiry`, one DNS UPDATE deletes that name and adds the same TXT at `exp-<4x8>[.server_id].issuer`. Only the first label changes. A verifier that looks up the cert's key name gets NXDOMAIN. The cert is expired. Refresh and revoke read the `exp-` name.
+3. At `expiry` plus `refresh_grace`, the `exp-` name is deleted.
 4. Revoke deletes whichever of those two names is published, immediately. A revoked cert cannot be refreshed.
 
 Verifiers MUST check `expiry`. A published key, including the `exp-` name, is not proof the cert is still valid.
@@ -238,7 +243,7 @@ Four blocks of eight. Hyphens between the blocks. The random part is the whole i
 dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
 ```
 
-`pubkey` in the cert is `<4x8>[.SERVER_ID]`. The TXT is at the Key FQDN. There is no absolute form, so a key can only live under the issuer's domain.
+`pubkey` in the cert is `<4x8>[.server_id]`. The TXT is at the Key FQDN. There is no absolute form, so a key can only live under the issuer's domain.
 
 ```
 pubkey <4x8>.iss1
@@ -246,9 +251,9 @@ issuer example.com
 Key FQDN <4x8>.iss1.example.com
 ```
 
-`SERVER_ID` is relative to `ISSUER`. `SERVER_ID=iss1` with `ISSUER=example.com` is the zone `iss1.example.com`. There is no absolute form.
+`server_id` is relative to `issuer`. `server_id: iss1` with `issuer: example.com` is the zone `iss1.example.com`. There is no absolute form.
 
-Unset, the zone is `ISSUER` itself, and `pubkey` is only the 4×8 id.
+Empty, the zone is `issuer` itself, and `pubkey` is only the 4×8 id.
 
 `a.iss1` is still relative. That zone is `a.iss1.example.com`.
 
@@ -267,11 +272,11 @@ Each server owns its own sub-domain, so many servers can sit behind nginx.
 docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
   -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
-  -e ISSUER=example.com \
-  -e SERVER_ID=iss1 \
   -e SYSLOG_STDOUT=Y \
   is-this-you-cert-issuer
 ```
+
+Put `issuer` and `server_id` in `/opt/data/etc/config.yaml` on that volume. `etc/config.yaml.example` lists every key.
 
 `./dkmk` writes `build.txt` (`date +%Y%m%d.%H%M`) and builds the image. `build.txt` is not committed.
 
@@ -291,39 +296,47 @@ You should see `"ES384"` and the base64 key.
 
 ## Config
 
+The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key has a built-in default, so a file that only sets `issuer` is enough. A missing file fails start-up because `issuer` is absent. Bad YAML, a value that is not a mapping, an unknown key, a wrong type, a missing `issuer`, or a value outside its range is logged to syslog and that process sleeps instead of restarting. `etc/config.yaml.example` is the same list.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `issuer` | required | Domain in the cert, and the last part of the Key FQDN. When the request omits `api`, the cert `api` is the label `api`. There is no built-in domain. |
+| `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
+| `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |
+| `max_lifetime` | `7776000` (90 days) | Longest `lifetime`, in seconds. From `min_lifetime` to 366 days. |
+| `cert_default_lifetime` | `7776000` (90 days) | Used when the request omits `lifetime` and `payload.cert` is a non-empty list. Must sit inside `min_lifetime`..`max_lifetime`. |
+| `non_cert_default_lifetime` | `3600` (1 hour) | Used when the request omits `lifetime` and `cert` is absent or empty. Must sit inside `min_lifetime`..`max_lifetime`. |
+| `refresh_grace` | `2592000` (30 days) | Seconds the `exp-` key TXT stays published after `expiry`. Whole seconds, from 0 to 366 days. Revoke ignores this and deletes immediately. |
+| `notify` | unset | Secondaries to notify on each change. A list of addresses, or one string. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
+| `allow_transfer` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. A list, or one string. |
+| `doh_api` | `https://api.isthisyou.org` | Base URL of the JSON DoH API. DS and key lookups are `{doh_api}?name=&type=&do=1`. |
+
+A string for `notify` or `allow_transfer` separates items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
+
+Two environment variables are read by the syslog start script, before Python runs:
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ISSUER` | `example.com` | Domain in the cert, and the last part of the Key FQDN. When the request omits `api`, the cert `api` is the label `api`. |
-| `SERVER_ID` | unset | Name under `ISSUER`. `iss1` is the zone `iss1.example.com`. Unset means the issuer zone, and `pubkey` is only the 4×8 id. |
-| `MIN_LIFETIME` | `60` | Shortest `lifetime`, in seconds. Short enough for a login challenge. |
-| `MAX_LIFETIME` | `7776000` (90 days) | Longest `lifetime`, in seconds. Hard ceiling is 366 days. |
-| `DEFAULT_LIFETIME` | `7776000` (90 days) | Used when the request omits `lifetime`. |
 | `SYSLOG_SERVER` | unset | Send logs to this host. |
 | `SYSLOG_STDOUT` | unset | `Y` prints logs on stdout. |
-| `NOTIFY` | unset | Secondaries to notify on each change. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
-| `ALLOW_TRANSFER` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. |
-| `DOH_API` | `https://api.isthisyou.org` | Base URL of the JSON DoH API. DS and key lookups are `{DOH_API}?name=&type=&do=1`. |
-| `REFRESH_GRACE` | `2592000` (30 days) | Seconds the `exp-` key TXT stays published after `expiry`. Whole seconds, from 0 to 366 days. Revoke ignores this and deletes immediately. |
 
-Separate list items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
-
-If neither syslog variable is set, logs go to `/opt/data/log/messages`.
+If neither is set, logs go to `/opt/data/log/messages`.
 
 These are fixed in code:
 
 * HTTP port 8080
 * DNS port 53
 * Issuer signature `ES384`, P-384, SHA-384
-* Accepted client `alg` values `ES256` and `ES384`
+* Signature algorithm ES384 (P-384, SHA-384, algorithm 14)
 * TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 300. SOA TTL 300 seconds. See Revocation.
 * Ack window 3600 seconds from issue. Pending files live in `/opt/data/pending`.
 * Body limit 8192 bytes
 * JSON DoH timeout 10 seconds
 * Refresh path `/v1/certs/refresh`, and no HTTP redirect on that path
 
-Set `ISSUER` and `SERVER_ID` before real use. The defaults are only so the container can boot.
+Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`.
 
-Changing `SERVER_ID` after the first start needs an empty data volume. The zone file is named from `SERVER_ID` and `ISSUER`, and it is kept.
+Changing `server_id` or `issuer` after the first start needs an empty data volume. The zone file is named from them, and it is kept.
 
 ## Inside the container
 
@@ -332,7 +345,7 @@ Alpine 3.24. Read-only root. `/run` and `/tmp` are `/dev/shm`. Data is `/opt/dat
 | Process | Role |
 | --- | --- |
 | Knot | Authoritative for the server zone. Unsigned. |
-| de-spooler | Reads spool jobs. Updates Knot. At `expiry`, moves the TXT to the `exp-` name. Deletes that name after `REFRESH_GRACE`, or immediately on revoke. |
+| de-spooler | Reads spool jobs. Updates Knot. At `expiry`, moves the TXT to the `exp-` name. Deletes that name after `refresh_grace`, or immediately on revoke. |
 | gunicorn | The HTTP API. |
 
 Knot accepts updates only from `127.0.0.1` and only with a TSIG key.
@@ -356,7 +369,7 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 `document.rrsets[]` has `name`, `type`, `ttl`, and `wire` (base64 of the rdata).
 
-dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `REFRESH_GRACE`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. Revoke sets `expires_at` to 0.
+dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `refresh_grace`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. Revoke sets `expires_at` to 0.
 
 SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30.
 

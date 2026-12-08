@@ -8,5 +8,5 @@ while [ ! -S /dev/log ] || [ ! -f /run/knot/tsig.key ]; do
   fi
   sleep 0.1
 done
-python3 -c 'from cert_issuer.config import Settings; Settings.load()' || exec sleep 1002
+python3 -c 'from cert_issuer.config import load_checked; load_checked()' || exec sleep 1002
 exec su-exec ity:ity python3 -m cert_issuer.despool

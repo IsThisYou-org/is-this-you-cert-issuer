@@ -2,13 +2,35 @@
 # Prepare the data volume and the TSIG key, then become busybox init.
 # The root filesystem is read-only. /run and /tmp are /dev/shm.
 set -eu
+
+ensure_syslog() {
+  if [ -S /dev/log ]; then
+    return
+  fi
+  /usr/local/bin/start_syslog &
+  i=0
+  while [ ! -S /dev/log ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 50 ]; then
+      return
+    fi
+    sleep 0.1
+  done
+}
+
 mkdir -p \
   /opt/data/log \
+  /opt/data/etc \
   /opt/data/spool/tmp \
   /opt/data/live \
   /opt/data/knot \
   /run/knot
-python3 -m cert_issuer.knotsetup || exec sleep 1000
+if ! err=$(python3 -m cert_issuer.knotsetup 2>&1); then
+  printf '%s\n' "$err" >&2
+  ensure_syslog
+  printf '%s\n' "$err" | python3 -c 'import sys; from cert_issuer.config import syslog_line; syslog_line(sys.stdin.read())' || true
+  exec sleep 1000
+fi
 chown -R ity:ity /opt/data /run/knot
 chmod 0440 /run/knot/knot.conf /run/knot/tsig.key
 exec /sbin/init

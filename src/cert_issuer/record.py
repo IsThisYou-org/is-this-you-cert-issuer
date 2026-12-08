@@ -1,8 +1,7 @@
 """Algorithms and the TXT record that publishes one single-use public key.
 
-``ALGORITHMS`` is the only table. The issuer always signs with
-``ISSUER_ALG`` (ES384). A request ``alg`` may name any entry in the
-table: ES384, or ES256 for a key that a phone hardware store can hold.
+``ALGORITHMS`` is the only table. Every signature is ES384 (P-384,
+SHA-384, algorithm 14). There is no other algorithm.
 
 The TXT record is one rdata with two character-strings::
 
@@ -45,7 +44,6 @@ class Algorithm:
 
 # Add or drop a row here. Nothing else lists the algorithms.
 ALGORITHMS = {
-    "ES256": Algorithm("ES256", ec.SECP256R1(), hashes.SHA256, 32),
     "ES384": Algorithm("ES384", ec.SECP384R1(), hashes.SHA384, 48),
 }
 

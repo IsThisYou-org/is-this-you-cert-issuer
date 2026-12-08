@@ -1,6 +1,6 @@
-"""NOTIFY targets and extra transfer clients.
+"""notify targets and extra transfer clients.
 
-NOTIFY entries may name a port. ALLOW_TRANSFER entries are addresses
+notify entries may name a port. allow_transfer entries are addresses
 or prefixes, with no port. Knot is given ``addr@port`` for each notify
 remote. Transfers use the IP only, with no TSIG.
 """
@@ -25,13 +25,13 @@ class NotifyTarget:
 
 
 def parse_notify(raw: str) -> tuple[NotifyTarget, ...]:
-    """NOTIFY list. A bare IP uses port 53."""
+    """notify list. A bare IP uses port 53."""
 
     return tuple(_notify_token(token) for token in _tokens(raw))
 
 
 def parse_allow_transfer(raw: str) -> tuple[str, ...]:
-    """ALLOW_TRANSFER list. IPs and CIDR prefixes. No ports."""
+    """allow_transfer list. IPs and CIDR prefixes. No ports."""
 
     return tuple(_allow_token(token) for token in _tokens(raw))
 
@@ -47,9 +47,9 @@ def _notify_token(token: str) -> NotifyTarget:
     from cert_issuer.config import ConfigError
 
     if token.endswith("."):
-        raise ConfigError(f"NOTIFY address must not end with a dot: {token}")
+        raise ConfigError(f"notify address must not end with a dot: {token}")
     if "/" in token:
-        raise ConfigError(f"NOTIFY address must be a single IP: {token}")
+        raise ConfigError(f"notify address must be a single IP: {token}")
     if token.startswith("["):
         return _bracket_v6(token)
     if token.count(":") == 1:
@@ -64,7 +64,7 @@ def _notify_token(token: str) -> NotifyTarget:
             return NotifyTarget(ipv6, _port(port_text, token))
     ip = _ip(token)
     if ip is None:
-        raise ConfigError(f"NOTIFY address is invalid: {token}")
+        raise ConfigError(f"notify address is invalid: {token}")
     return NotifyTarget(ip, 53)
 
 
@@ -73,11 +73,11 @@ def _bracket_v6(token: str) -> NotifyTarget:
 
     end = token.find("]")
     if end < 2 or not token.startswith("[") or not token[end:].startswith("]:"):
-        raise ConfigError(f"NOTIFY address is invalid: {token}")
+        raise ConfigError(f"notify address is invalid: {token}")
     host = token[1:end]
     ipv6 = _ipv6(host)
     if ipv6 is None:
-        raise ConfigError(f"NOTIFY address is invalid: {token}")
+        raise ConfigError(f"notify address is invalid: {token}")
     return NotifyTarget(ipv6, _port(token[end + 2:], token))
 
 
@@ -85,18 +85,18 @@ def _allow_token(token: str) -> str:
     from cert_issuer.config import ConfigError
 
     if token.endswith("."):
-        raise ConfigError(f"ALLOW_TRANSFER address must not end with a dot: {token}")
+        raise ConfigError(f"allow_transfer address must not end with a dot: {token}")
     if _has_port(token):
-        raise ConfigError(f"ALLOW_TRANSFER must not include a port: {token}")
+        raise ConfigError(f"allow_transfer must not include a port: {token}")
     if "/" in token:
         try:
             network = ipaddress.ip_network(token, strict=True)
         except ValueError as exc:
-            raise ConfigError(f"ALLOW_TRANSFER prefix is invalid: {token}") from exc
+            raise ConfigError(f"allow_transfer prefix is invalid: {token}") from exc
         return str(network)
     ip = _ip(token)
     if ip is None:
-        raise ConfigError(f"ALLOW_TRANSFER address is invalid: {token}")
+        raise ConfigError(f"allow_transfer address is invalid: {token}")
     return ip
 
 
@@ -116,10 +116,10 @@ def _port(text: str, token: str) -> int:
     from cert_issuer.config import ConfigError
 
     if not text.isdigit():
-        raise ConfigError(f"NOTIFY port is invalid: {token}")
+        raise ConfigError(f"notify port is invalid: {token}")
     number = int(text)
     if number < 1 or number > 65535:
-        raise ConfigError(f"NOTIFY port is invalid: {token}")
+        raise ConfigError(f"notify port is invalid: {token}")
     return number
 
 

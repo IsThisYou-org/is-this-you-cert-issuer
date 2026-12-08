@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test libraries
-        run: python -m pip install cryptography dnspython idna
+        run: python -m pip install cryptography dnspython idna PyYAML
       - name: Build
         run: date +%Y%m%d.%H%M > build.txt && docker build -t is-this-you-cert-issuer:ci .
       - name: Live test

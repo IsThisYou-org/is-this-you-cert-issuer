@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -23,8 +24,8 @@ import dns.rdatatype
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -36,6 +37,7 @@ from cert_issuer.names import generate, verify  # noqa: E402
 
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
+DATA: Path | None = None
 NET = "ity-ci-axfr"
 ISSUER_IP = "172.29.40.10"
 NOTIFY_IP = "172.29.40.20"
@@ -65,14 +67,14 @@ def main() -> None:
         _expect_error(http_port, UNSIGNED, "domain_not_signed")
         signed_certs = []
         posts = (
-            ("ES384", None, DOMAIN),
-            ("ES256", "api.example.com", DOMAIN),
-            ("ES384", None, HANDSHAKE),
+            (None, DOMAIN),
+            ("api.example.com", DOMAIN),
+            (None, HANDSHAKE),
         )
-        for alg, api, domain in posts:
-            cert, private_key = _post(http_port, dns_port, alg, api, domain)
+        for api, domain in posts:
+            cert = _post(http_port, dns_port, api, domain)
             _check_cert_shape(cert, api, domain)
-            signed_certs.append(_sign_local(private_key, alg, cert))
+            signed_certs.append(cert)
         _expect_ack_needs_domain_key(http_port, signed_certs[0])
         _expect_refresh_refused(http_port, signed_certs[0])
         _expect_revoke_refused(http_port, signed_certs[0])
@@ -105,19 +107,9 @@ def _run() -> None:
         "-p",
         "127.0.0.1::53/udp",
         "-e",
-        f"ISSUER={ISSUER}",
-        "-e",
-        f"SERVER_ID={SERVER_ID}",
-        "-e",
-        "MIN_LIFETIME=1",
-        "-e",
-        f"REFRESH_GRACE={GRACE}",
-        "-e",
         "SYSLOG_STDOUT=Y",
-        "-e",
-        f"NOTIFY={NOTIFY_IP}:5353",
-        "-e",
-        f"ALLOW_TRANSFER={ISSUER_IP}",
+        "-v",
+        f"{_data_dir()}:/opt/data",
         "--network",
         NET,
         "--ip",
@@ -181,13 +173,8 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
-def _post(port: int, dns_port: int, alg: str, api: str | None, domain: str):
-    curve = ec.SECP256R1() if alg == "ES256" else ec.SECP384R1()
-    private_key = ec.generate_private_key(curve)
-    der = private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+def _post(port: int, dns_port: int, api: str | None, domain: str):
     payload = {
-        "alg": alg,
-        "key": base64.b64encode(der).decode("ascii"),
         "lifetime": LIFETIME,
         "payload": {
             "domain": domain,
@@ -203,8 +190,8 @@ def _post(port: int, dns_port: int, alg: str, api: str | None, domain: str):
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
         raise SystemExit(f"POST failed: {status} {body!r}\n{_logs()}")
-    if not isinstance(body, dict) or "key" in body or "sig" in body:
-        raise SystemExit(f"POST body was not an unsigned cert: {body!r}")
+    if not isinstance(body, dict) or "key" in body or "sig" not in body:
+        raise SystemExit(f"POST body was not a signed cert: {body!r}")
     full = full_key_name(body["pubkey"], body["issuer"])
     try:
         already = _txt(dns_port, full)
@@ -212,29 +199,25 @@ def _post(port: int, dns_port: int, alg: str, api: str | None, domain: str):
         already = None
     if already is not None:
         raise SystemExit(f"key {full} was published before ack")
-    return body, private_key
+    return body
 
 
-def _sign_local(private_key, alg: str, cert: dict) -> dict:
-    signed = {key: value for key, value in cert.items() if key != "sig"}
-    digest = hashes.SHA256() if alg == "ES256" else hashes.SHA384()
-    width = 32 if alg == "ES256" else 48
-    der = private_key.sign(canonicalize(signed), ec.ECDSA(digest))
-    part_r, part_s = decode_dss_signature(der)
-    raw = part_r.to_bytes(width, "big") + part_s.to_bytes(width, "big")
-    signed["sig"] = base64.b64encode(raw).decode("ascii")
-    return signed
+def _phone(cert: dict, payload: dict) -> dict:
+    now = int(time.time())
+    return {
+        "pubkey": generate("user.example", now),
+        "issuer": cert["payload"]["domain"],
+        "start": now,
+        "expiry": now + 60,
+        "payload": payload,
+        "sig": "AAAA",
+    }
 
 
 def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
-    user_key = generate("user.example", int(time.time()))
     status, body = post_json(
         f"http://127.0.0.1:{port}/v1/certs/ack",
-        {
-            "cert": cert,
-            "pubkey": user_key,
-            "sig": "AAAA"
-        },
+        _phone(cert, {"cert": cert}),
         timeout=50,
     )
     if 300 <= status < 400:
@@ -244,8 +227,8 @@ def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
 
 
 def _check_cert_shape(cert: dict, api: str | None, domain: str) -> None:
-    if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert or "sig" in cert or "key" in cert:
-        raise SystemExit(f"request fields leaked into the cert: {sorted(cert)}")
+    if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert or "key" in cert or "sig" not in cert:
+        raise SystemExit(f"cert fields are wrong: {sorted(cert)}")
     expected = "api" if api is None else api
     if cert.get("issuer") != ISSUER or cert["api"] != expected:
         raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
@@ -385,9 +368,33 @@ def _logs() -> str:
         return f"(no logs: {exc})"
 
 
+def _data_dir() -> Path:
+    global DATA
+    DATA = Path(tempfile.mkdtemp(prefix="ity-ci-"))
+    etc = DATA / "etc"
+    etc.mkdir()
+    (etc / "config.yaml").write_text(
+        "\n".join([
+            f"issuer: {ISSUER}",
+            f"server_id: {SERVER_ID}",
+            "min_lifetime: 1",
+            f"refresh_grace: {GRACE}",
+            "notify:",
+            f"  - {NOTIFY_IP}:5353",
+            "allow_transfer:",
+            f"  - {ISSUER_IP}",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return DATA
+
+
 def _remove() -> None:
     subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     subprocess.run(["docker", "network", "rm", NET], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if DATA is not None:
+        shutil.rmtree(DATA, ignore_errors=True)
 
 
 def _expect_bad_domain(port: int) -> None:
@@ -423,31 +430,21 @@ def _expect_error(port: int, domain: str, error: str) -> None:
 
 
 def _expect_refresh_refused(port: int, cert: dict) -> None:
-    user_key = generate("user.example", int(time.time()))
     status, body = post_json(
         f"http://127.0.0.1:{port}/v1/certs/refresh",
-        {
-            "cert": cert,
-            "pubkey": user_key,
-            "sig": "AAAA"
-        },
+        _phone(cert, {"cert": cert}),
         timeout=50,
     )
     if 300 <= status < 400:
         raise SystemExit(f"refresh answered with a redirect: {status} {body!r}")
-    if status != 400 or not isinstance(body, dict) or body.get("error") != "cert_key_invalid":
+    if status != 400 or not isinstance(body, dict) or body.get("error") != "user_key_not_signed":
         raise SystemExit(f"refresh was not refused: {status} {body!r}\n{_logs()}")
 
 
 def _expect_revoke_refused(port: int, cert: dict) -> None:
-    user_key = generate("user.example", int(time.time()))
     status, body = post_json(
         f"http://127.0.0.1:{port}/v1/certs/revoke",
-        {
-            "cert": cert,
-            "pubkey": user_key,
-            "sig": "AAAA"
-        },
+        _phone(cert, {"cert": cert}),
         timeout=50,
     )
     if 300 <= status < 400:

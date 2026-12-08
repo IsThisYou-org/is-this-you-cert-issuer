@@ -45,7 +45,8 @@ def run_once(spool_dir, live_dir, send, now: int | None = None) -> None:
     ``send(job, action)`` performs one DNS update. ``action`` is ``add``,
     ``rename``, or ``delete``. A failure leaves the file in place so the
     next pass retries. ``rename`` is one update: delete the live name and
-    add the ``exp-`` name.
+    add the ``exp-`` name. ``add`` of a refresh also deletes the old key's
+    live name and its ``exp-`` name in that same update.
     """
 
     stamp = int(time.time()) if now is None else int(now)
@@ -148,6 +149,8 @@ def fill_update(update, job, action: str) -> None:
     """Add the RRsets for one de-spooler action to a single DNS UPDATE."""
 
     if action == "add":
+        for name in _replace_names(job.document):
+            update.delete(name, dns.rdatatype.TXT)
         for name, ttl, _rdtype, rdatas in _rrsets(job.document):
             update.add(name, ttl, *rdatas)
         return
@@ -184,6 +187,15 @@ def _mark_renamed(path, job) -> None:
     document["rrsets"] = [expired]
     document.pop("rename_at", None)
     replace_job(path, job, document=document)
+
+
+def _replace_names(document: dict) -> list:
+    """Old key names a refresh ack removes while adding the new TXT."""
+
+    names = document.get("replace_names")
+    if not isinstance(names, list):
+        return []
+    return [dns.name.from_text(str(item)) for item in names if isinstance(item, str) and item != ""]
 
 
 def _delete_names(document: dict) -> list:

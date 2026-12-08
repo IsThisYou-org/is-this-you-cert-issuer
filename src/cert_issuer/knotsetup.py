@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import base64
 import os
-import sys
 
-from cert_issuer.config import RUN_DIR, TSIG_ALGORITHM, TSIG_NAME, Settings
+from cert_issuer.config import RUN_DIR, TSIG_ALGORITHM, TSIG_NAME, Settings, log_startup
 from cert_issuer.zone import zone_file
 
 
@@ -20,7 +19,7 @@ def main() -> None:
         settings = Settings.load()
         write(settings)
     except Exception as exc:
-        print(f"knot setup failed: {exc}", file=sys.stderr)
+        log_startup(f"knot setup failed: {exc}")
         raise SystemExit(1) from exc
 
 

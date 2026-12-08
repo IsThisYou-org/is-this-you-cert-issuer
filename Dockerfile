@@ -13,6 +13,7 @@ RUN apk add --no-cache \
         py3-dnspython \
         py3-cryptography \
         py3-idna \
+        py3-yaml \
         ca-certificates \
         knot \
         su-exec \

@@ -58,15 +58,26 @@ def sign_cert(private, alg, cert) -> dict:
 
 
 def issued(body, settings, now=None, lookup=None):
-    """Issue with an app-supplied public key and return the cert the app would sign."""
+    """Issue a cert. The issuer signs it and the private key is already gone."""
 
     prepared = dict(body)
-    alg_name = prepared.get("alg", "ES384")
-    private, spki, alg = app_key(alg_name)
-    prepared["key"] = spki
-    prepared["alg"] = alg_name
-    cert, job = issue_cert(prepared, settings, now=now, lookup=lookup)
-    return sign_cert(private, alg, cert), job
+    prepared.pop("alg", None)
+    prepared.pop("key", None)
+    return issue_cert(prepared, settings, now=now, lookup=lookup)
+
+
+def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: int = 3600) -> dict:
+    """A phone Signed Object. ``issuer`` is the domain the key is published under."""
+
+    body = {
+        "pubkey": pubkey,
+        "issuer": issuer,
+        "start": now,
+        "expiry": now + window,
+        "payload": payload,
+    }
+    body["sig"] = sign_cert(private, ALGORITHMS["ES384"], body)["sig"]
+    return body
 
 
 def settings(tmp_path, **overrides) -> Settings:
@@ -75,7 +86,8 @@ def settings(tmp_path, **overrides) -> Settings:
         "server_id": "iss1",
         "min_lifetime": 1,
         "max_lifetime": 1000,
-        "default_lifetime": 60,
+        "cert_default_lifetime": 60,
+        "non_cert_default_lifetime": 60,
         "spool_dir": tmp_path / "spool",
         "live_dir": tmp_path / "live",
         "pending_dir": tmp_path / "pending",

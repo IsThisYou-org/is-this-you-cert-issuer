@@ -28,6 +28,7 @@ class PendingRecord:
     job: bytes | None
     spki: bytes
     cert: dict
+    replaces: str | None = None
 
 
 class PendingStore:
@@ -36,22 +37,31 @@ class PendingStore:
     def __init__(self, directory) -> None:
         self.directory = directory
 
-    def add(self, key_id: str, issued_at: int, job: bytes, spki: bytes, now: int, cert: dict | None = None) -> None:
+    def add(
+        self,
+        key_id: str,
+        issued_at: int,
+        job: bytes,
+        spki: bytes,
+        now: int,
+        cert: dict | None = None,
+        replaces: str | None = None,
+    ) -> None:
         self.sweep(now)
         path = self._path(key_id)
         if path.exists():
             raise FileExistsError(key_id)
-        self._write(
-            path,
-            {
-                "acked": False,
-                "cert": cert or {},
-                "id": key_id,
-                "issued_at": int(issued_at),
-                "job": _b64(job),
-                "spki": _b64(spki),
-            },
-        )
+        payload = {
+            "acked": False,
+            "cert": cert or {},
+            "id": key_id,
+            "issued_at": int(issued_at),
+            "job": _b64(job),
+            "spki": _b64(spki),
+        }
+        if replaces:
+            payload["replaces"] = replaces
+        self._write(path, payload)
 
     def get(self, key_id: str) -> PendingRecord | None:
         path = self._path(key_id)
@@ -63,17 +73,17 @@ class PendingStore:
         record = self.get(key_id)
         if record is None:
             return
-        self._write(
-            self._path(key_id),
-            {
-                "acked": True,
-                "cert": record.cert,
-                "id": record.key_id,
-                "issued_at": record.issued_at,
-                "job": None,
-                "spki": _b64(record.spki),
-            },
-        )
+        payload = {
+            "acked": True,
+            "cert": record.cert,
+            "id": record.key_id,
+            "issued_at": record.issued_at,
+            "job": None,
+            "spki": _b64(record.spki),
+        }
+        if record.replaces:
+            payload["replaces"] = record.replaces
+        self._write(self._path(key_id), payload)
 
     def delete(self, key_id: str) -> None:
         self._path(key_id).unlink(missing_ok=True)
@@ -123,6 +133,7 @@ def _read(path) -> PendingRecord:
             job=None if job is None else base64.b64decode(job, validate=True),
             spki=base64.b64decode(payload["spki"], validate=True),
             cert=payload.get("cert") if isinstance(payload.get("cert"), dict) else {},
+            replaces=payload["replaces"] if isinstance(payload.get("replaces"), str) and payload["replaces"] else None,
         )
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("pending file is incomplete") from exc

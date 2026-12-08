@@ -40,7 +40,6 @@ def _issue(tmp_path, body, lookup=None, **overrides):
 
 def test_round_trip_and_record(tmp_path):
     body = _body(
-        alg="ES256",
         lifetime=90,
         payload={
             "domain": "signed.example",
@@ -76,17 +75,17 @@ def test_round_trip_and_record(tmp_path):
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
-    assert len(raw) == 64
+    assert len(raw) == 96
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, full, cert["expiry"], "ES256")
-    assert public_key.curve.name == "secp256r1"
+    public_key = _public_key_from_job(job, full, cert["expiry"], "ES384")
+    assert public_key.curve.name == "secp384r1"
     der = encode_dss_signature(
-        int.from_bytes(raw[:32], "big"),
-        int.from_bytes(raw[32:], "big"),
+        int.from_bytes(raw[:48], "big"),
+        int.from_bytes(raw[48:], "big"),
     )
-    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA256()))
+    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
 
 
 def test_expiry_is_the_server_default(tmp_path):
@@ -109,16 +108,48 @@ def test_payload_is_copied_unchanged(tmp_path):
         now=_NOW,
         cert=["age_18-20"],
         permit=["shop.example", "*"],
-        color="blue",
+        color="#0000FF",
         label="Shop",
         note={"n": 1},
     )
     cert, _job = _issue(tmp_path, {"payload": payload})
     assert cert["payload"] == payload
+    assert cert["payload"]["color"] == "#0000FF"
     assert cert["payload"]["domain"] == "signed.example"
     assert cert["payload"]["until"] == _NOW + 1_000_000
     assert "cert" not in cert
     assert "permit" not in cert
+
+
+def test_color_must_be_web_hex(tmp_path):
+    kept = claim(now=_NOW, color="#3366Aa")
+    cert, _job = _issue(tmp_path, {"payload": kept})
+    assert cert["payload"]["color"] == "#3366Aa"
+    assert cert["payload"] == kept
+    for bad in ("blue", "#fff", "#336699aa", "336699", "#33669g", 1, None):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": claim(now=_NOW, color=bad)})
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
+        assert "#RRGGBB" in str(caught.value)
+
+
+def test_permit_requires_a_cert_list(tmp_path):
+    accepted, _job = _issue(tmp_path, {"payload": claim(now=_NOW, permit=["ebay.com", "*"])})
+    assert accepted["payload"]["permit"] == ["ebay.com", "*"]
+    assert accepted["payload"]["cert"] == ["age_18-20"]
+
+    for payload in (
+            claim(now=_NOW, cert=[]),
+        {
+            key: value
+            for key, value in claim(now=_NOW).items() if key != "cert"
+        },
+    ):
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": payload})
+        assert caught.value.status == 400
+        assert caught.value.error == "permit_without_certs"
 
 
 def test_list_field_string_is_rejected(tmp_path):
@@ -159,7 +190,7 @@ def test_list_field_list_is_kept(tmp_path):
 
 
 def test_txt_ttl_follows_final_lifetime(tmp_path):
-    wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
+    wide = {"max_lifetime": 90 * 86400, "cert_default_lifetime": 90 * 86400}
     for lifetime, ttl in ((86399, 60), (86400, 300)):
         _cert, job = _issue(tmp_path, _body(lifetime=lifetime), **wide)
         decoded = decode_job(Path("job"), job)
@@ -168,7 +199,7 @@ def test_txt_ttl_follows_final_lifetime(tmp_path):
 
 
 def test_pubkey_is_relative_to_issuer(tmp_path):
-    """Unset SERVER_ID: pubkey is the 4x8 id. DNS uses the Key FQDN."""
+    """Empty server_id: pubkey is the 4x8 id. DNS uses the Key FQDN."""
     cert, job = _issue(tmp_path, _body(), server_id="")
     assert "." not in cert["pubkey"]
     full = full_key_name(cert["pubkey"], cert["issuer"])
@@ -181,7 +212,7 @@ def test_pubkey_is_relative_to_issuer(tmp_path):
     assert full_key_name(nested["pubkey"], "example.com") == nested["pubkey"] + ".example.com"
 
 
-def test_server_id_is_relative_to_issuer(tmp_path, monkeypatch):
+def test_server_id_is_relative_to_issuer(tmp_path):
     from cert_issuer.config import Settings
 
     plain = settings(tmp_path)
@@ -191,52 +222,155 @@ def test_server_id_is_relative_to_issuer(tmp_path, monkeypatch):
     assert settings(tmp_path, server_id="a.iss1").zone == "a.iss1.example.com"
     assert settings(tmp_path, server_id="keys.example.net").zone == "keys.example.net.example.com"
 
-    monkeypatch.setenv("ISSUER", "example.com")
-    monkeypatch.delenv("SERVER_ID", raising=False)
-    assert Settings.load().zone == "example.com"
-    assert Settings.load().doh_api == "https://api.isthisyou.org"
+    missing = tmp_path / "no-such.yaml"
+    with pytest.raises(ConfigError) as caught:
+        Settings.load(missing)
+    assert "issuer is required" in str(caught.value)
 
-    monkeypatch.setenv("SERVER_ID", "iss1")
-    loaded = Settings.load()
+    bare = Settings.load(_config(tmp_path, "issuer: example.com\n"))
+    assert bare.server_id == ""
+    assert bare.zone == "example.com"
+    assert bare.doh_api == "https://api.isthisyou.org"
+    assert bare.cert_default_lifetime == 90 * 86400
+    assert bare.non_cert_default_lifetime == 3600
+    assert bare.refresh_grace == DEFAULT_REFRESH_GRACE
+
+    with pytest.raises(ConfigError) as caught:
+        Settings.load(_config(tmp_path, "issuer: ''\n"))
+    assert "issuer is required" in str(caught.value)
+
+    loaded = Settings.load(_config(tmp_path, "issuer: example.com\nserver_id: iss1\n"))
     assert loaded.server_id == "iss1"
     assert loaded.zone == "iss1.example.com"
 
-    monkeypatch.setenv("SERVER_ID", "a.iss1")
-    assert Settings.load().zone == "a.iss1.example.com"
+    nested = Settings.load(_config(tmp_path, "issuer: example.com\nserver_id: a.iss1\n"))
+    assert nested.zone == "a.iss1.example.com"
 
-    monkeypatch.setenv("DOH_API", "https://resolver.example/dns")
-    assert Settings.load().doh_api == "https://resolver.example/dns"
+    custom = Settings.load(
+        _config(tmp_path, "issuer: example.com\ndoh_api: https://resolver.example/dns\nrefresh_grace: 60\n"))
+    assert custom.doh_api == "https://resolver.example/dns"
+    assert custom.refresh_grace == 60
 
-    monkeypatch.setenv("DOH_API", "not-a-url")
     with pytest.raises(ConfigError):
-        Settings.load()
-
-    monkeypatch.setenv("DOH_API", "https://api.isthisyou.org")
-    assert Settings.load().refresh_grace == DEFAULT_REFRESH_GRACE
-    monkeypatch.setenv("REFRESH_GRACE", "60")
-    assert Settings.load().refresh_grace == 60
-    monkeypatch.setenv("REFRESH_GRACE", "0")
-    assert Settings.load().refresh_grace == 0
-    monkeypatch.setenv("REFRESH_GRACE", "nope")
+        Settings.load(_config(tmp_path, "issuer: example.com\ndoh_api: not-a-url\n"))
     with pytest.raises(ConfigError):
-        Settings.load()
-    monkeypatch.setenv("REFRESH_GRACE", str(366 * 86400 + 1))
+        Settings.load(_config(tmp_path, "issuer: example.com\nrefresh_grace: nope\n"))
     with pytest.raises(ConfigError) as caught:
-        Settings.load()
-    assert "REFRESH_GRACE" in str(caught.value)
-    monkeypatch.setenv("REFRESH_GRACE", str(DEFAULT_REFRESH_GRACE))
-
-    monkeypatch.setenv("ISSUER", "example.com.")
-    monkeypatch.setenv("SERVER_ID", "iss1")
+        Settings.load(_config(tmp_path, f"issuer: example.com\nrefresh_grace: {366 * 86400 + 1}\n"))
+    assert "refresh_grace" in str(caught.value)
     with pytest.raises(ConfigError) as caught:
-        Settings.load()
+        Settings.load(_config(tmp_path, "issuer: example.com.\nserver_id: iss1\n"))
+    assert "dot" in str(caught.value)
+    with pytest.raises(ConfigError) as caught:
+        Settings.load(_config(tmp_path, "issuer: example.com\nserver_id: iss1.\n"))
     assert "dot" in str(caught.value)
 
-    monkeypatch.setenv("ISSUER", "example.com")
-    monkeypatch.setenv("SERVER_ID", "iss1.")
+
+def test_config_file_overrides_and_rejects(tmp_path):
+    from cert_issuer.config import Settings
+
+    path = _config(tmp_path, "issuer: example.com\ncert_default_lifetime: 120\n")
+    loaded = Settings.load(path)
+    assert loaded.cert_default_lifetime == 120
+    assert loaded.non_cert_default_lifetime == 3600
+
     with pytest.raises(ConfigError) as caught:
-        Settings.load()
-    assert "dot" in str(caught.value)
+        Settings.load(_config(tmp_path, "nope: 1\n"))
+    assert "unknown key" in str(caught.value)
+    with pytest.raises(ConfigError):
+        Settings.load(
+            _config(tmp_path, "issuer: example.com\nmin_lifetime: 10\nmax_lifetime: 20\ncert_default_lifetime: 90\n"))
+    with pytest.raises(ConfigError):
+        Settings.load(_config(tmp_path, "- not a mapping\n"))
+
+
+def _config(tmp_path, text: str):
+    path = tmp_path / "etc" / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_omitted_lifetime_follows_the_payload(tmp_path):
+    wide = {
+        "max_lifetime": 90 * 86400,
+        "cert_default_lifetime": 90 * 86400,
+        "non_cert_default_lifetime": 3600,
+    }
+    cert, _job = _issue(tmp_path, _body(payload=claim(now=_NOW, until=_NOW + 90 * 86400 + 10)), **wide)
+    assert cert["expiry"] == _NOW + 90 * 86400
+
+    bare = claim(now=_NOW)
+    del bare["cert"]
+    del bare["permit"]
+    del bare["until"]
+    short, _job = _issue(tmp_path, {"payload": bare}, **wide)
+    assert "until" not in short["payload"]
+    assert short["expiry"] == _NOW + 3600
+
+    empty_permit = claim(now=_NOW, cert=[], until=_NOW + 100)
+    del empty_permit["permit"]
+    capped, _job = _issue(tmp_path, {"payload": empty_permit}, **wide)
+    assert capped["expiry"] == _NOW + 100
+
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, {
+            "payload": {
+                key: value
+                for key, value in claim(now=_NOW, cert=[], until=_NOW).items() if key != "permit"
+            }
+        }, **wide)
+    assert caught.value.error == "contract_expired"
+
+
+def test_refresh_lifetime_follows_the_original_payload(tmp_path):
+    from cert_issuer.issue import refresh_cert
+    from cert_issuer.names import generate
+    from cert_issuer.record import public_key_txt
+    from dnssec_validator import NameDoesNotExist
+    from tests.test_refresh import _public_key, _request, _rows, _user_txt
+
+    wide = {
+        "max_lifetime": 90 * 86400,
+        "cert_default_lifetime": 50,
+        "non_cert_default_lifetime": 3600,
+    }
+    cert, job = _issue(tmp_path, _body(lifetime=40), **wide)
+    cfg = settings(tmp_path, **wide)
+    user_key = ec.generate_private_key(ec.SECP384R1())
+    user_name = generate("user.example", _NOW)
+    issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
+
+    def lookup(name, rrtype):
+        if rrtype == "DS":
+            return signed_ds(name, rrtype)
+        if name == full_key_name(cert["pubkey"], cert["issuer"]):
+            return _rows(public_key_txt(issuer_key))
+        if name == f"{user_name}.{cert['payload']['domain']}":
+            return _rows(_user_txt(user_key.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    refreshed, _job = refresh_cert(_request(user_key, user_name, cert), cfg, now=_NOW + 5, lookup=lookup)
+    assert refreshed["expiry"] == _NOW + 5 + 50
+
+    bare = claim(now=_NOW)
+    del bare["cert"]
+    del bare["permit"]
+    other, other_job = _issue(tmp_path, {"lifetime": 40, "payload": bare}, **wide)
+    other_key = _public_key(other_job, full_key_name(other["pubkey"], other["issuer"]))
+
+    def other_lookup(name, rrtype):
+        if rrtype == "DS":
+            return signed_ds(name, rrtype)
+        if name == full_key_name(other["pubkey"], other["issuer"]):
+            return _rows(public_key_txt(other_key))
+        if name == f"{user_name}.{other['payload']['domain']}":
+            return _rows(_user_txt(user_key.public_key()))
+        raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
+
+    again, _job = refresh_cert(_request(user_key, user_name, other), cfg, now=_NOW + 5, lookup=other_lookup)
+    assert "cert" not in again["payload"]
+    assert again["expiry"] == _NOW + 5 + 3600
 
 
 def test_client_api_is_signed_unchanged(tmp_path):
@@ -281,19 +415,15 @@ def test_client_api_is_signed_unchanged(tmp_path):
         assert caught.value.error == "trailing_dot"
 
 
-def test_alg_absent_or_es256_is_not_in_the_cert(tmp_path):
-    for body in (_body(), _body(alg="ES256"), _body(alg="ES384")):
-        cert, _job = _issue(tmp_path, body)
-        assert "alg" not in cert
-        assert ISSUER_ALG.name == "ES384"
-
-
-def test_other_alg_is_rejected(tmp_path):
-    for alg in ("RS256", "es256", "ecdsa-p256", "", None, 256, True):
-        with pytest.raises(IssueError) as caught:
-            issue_cert(_body(alg=alg, key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
-        assert caught.value.status == 400
-        assert caught.value.error == "unsupported_alg"
+def test_the_issuer_signs_es384_and_a_client_key_is_rejected(tmp_path):
+    cert, _job = _issue(tmp_path, _body())
+    assert "alg" not in cert
+    assert ISSUER_ALG.name == "ES384"
+    assert len(base64.b64decode(cert["sig"])) == 96
+    with pytest.raises(IssueError) as caught:
+        issue_cert(_body(key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
+    assert caught.value.error == "bad_request"
+    assert "key" in str(caught.value)
 
 
 def test_unknown_top_level_key_is_rejected(tmp_path):
@@ -309,7 +439,7 @@ def test_unknown_top_level_key_is_rejected(tmp_path):
         },
         {
             "is-this-you": {
-                "alg": "ES256"
+                "note": "no"
             }
         },
         {
@@ -356,7 +486,7 @@ def test_lifetime_range(tmp_path):
 
 
 def test_contract_end_caps_expiry(tmp_path):
-    wide = {"max_lifetime": 90 * 86400, "default_lifetime": 90 * 86400}
+    wide = {"max_lifetime": 90 * 86400, "cert_default_lifetime": 90 * 86400}
     later = _NOW + 10_000
     cert, job = _issue(
         tmp_path,
@@ -410,14 +540,23 @@ def test_contract_end_caps_expiry(tmp_path):
 
     supplied = claim(now=_NOW)
     del supplied["cert"]
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, {"payload": supplied})
-    assert caught.value.status == 400
-    assert caught.value.error == "missing_cert"
+    del supplied["permit"]
+    plain, _job = _issue(tmp_path, {"payload": supplied})
+    assert "cert" not in plain["payload"]
+    assert plain["expiry"] == _NOW + 60
 
-    with pytest.raises(IssueError) as caught:
-        _issue(tmp_path, _body(payload=claim(now=_NOW, cert=[])))
-    assert caught.value.error == "missing_cert"
+    empty_list = claim(now=_NOW, cert=[])
+    del empty_list["permit"]
+    empty, _job = _issue(tmp_path, _body(payload=empty_list))
+    assert empty["payload"]["cert"] == []
+    assert empty["expiry"] == _NOW + 60
+
+    def no_lookup(_name, _rrtype):
+        raise AssertionError("an info request with no domain does not look one up")
+
+    info, _job = _issue(tmp_path, {"payload": {"label": "note"}}, lookup=no_lookup)
+    assert "domain" not in info["payload"]
+    assert info["payload"]["label"] == "note"
 
 
 def test_domain_lookup_and_refusal(tmp_path):
