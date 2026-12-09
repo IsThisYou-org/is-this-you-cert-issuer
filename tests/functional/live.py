@@ -177,6 +177,22 @@ def _wait_health(port: int) -> None:
     raise SystemExit(f"health did not become ready: {last}\n{_logs()}")
 
 
+def _issuer_post(url: str, payload: dict, timeout: float):
+    """POST, and try again when the DNSSEC lookup did not finish.
+
+    A slow resolver read is ``lookup_unavailable``. One timeout is not
+    a verdict on the domain.
+    """
+
+    status, body = 503, None
+    for _attempt in range(3):
+        status, body = post_json(url, payload, timeout=timeout)
+        if status != 503 or not isinstance(body, dict) or body.get("error") != "lookup_unavailable":
+            return status, body
+        time.sleep(1)
+    return status, body
+
+
 def _post(port: int, dns_port: int, api: str | None, domain: str):
     payload = {
         "lifetime": LIFETIME,
@@ -189,7 +205,7 @@ def _post(port: int, dns_port: int, api: str | None, domain: str):
     }
     if api is not None:
         payload["api"] = api
-    status, body = post_json(f"http://127.0.0.1:{port}/v1/sign", payload, timeout=50)
+    status, body = _issuer_post(f"http://127.0.0.1:{port}/v1/sign", payload, 50)
     if 300 <= status < 400:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
@@ -219,10 +235,10 @@ def _phone(cert: dict, payload: dict) -> dict:
 
 
 def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
-    status, body = post_json(
+    status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/ack",
         _phone(cert, {"cert": cert}),
-        timeout=50,
+        50,
     )
     if 300 <= status < 400:
         raise SystemExit(f"ack answered with a redirect: {status} {body!r}")
@@ -417,14 +433,14 @@ def _expect_sign_refused(port: int) -> None:
 
 def _expect_bad_domain(port: int) -> None:
     for domain, needle in (("xn--zz", "decode"), ("xn--qei9934e", "canonical")):
-        status, body = post_json(
+        status, body = _issuer_post(
             f"http://127.0.0.1:{port}/v1/sign",
             {"payload": {
                 "domain": domain,
                 "until": UNTIL,
                 "cert": ["age_18-20"]
             }},
-            timeout=10,
+            10,
         )
         if status != 400 or not isinstance(body, dict) or body.get("error") != "bad_domain":
             raise SystemExit(f"bad domain {domain} was not refused: {status} {body!r}")
@@ -433,7 +449,7 @@ def _expect_bad_domain(port: int) -> None:
 
 
 def _expect_error(port: int, domain: str, error: str) -> None:
-    status, body = post_json(
+    status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/sign",
         {"payload": {
             "domain": domain,
@@ -441,17 +457,17 @@ def _expect_error(port: int, domain: str, error: str) -> None:
             "cert": ["age_18-20"],
             "permit": ["*"]
         }},
-        timeout=50,
+        50,
     )
     if status != 400 or not isinstance(body, dict) or body.get("error") != error:
         raise SystemExit(f"expected {error} for {domain}: {status} {body!r}\n{_logs()}")
 
 
 def _expect_refresh_refused(port: int, cert: dict) -> None:
-    status, body = post_json(
+    status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/refresh",
         _phone(cert, {"cert": cert}),
-        timeout=50,
+        50,
     )
     if 300 <= status < 400:
         raise SystemExit(f"refresh answered with a redirect: {status} {body!r}")
@@ -460,10 +476,10 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
 
 
 def _expect_revoke_refused(port: int, cert: dict) -> None:
-    status, body = post_json(
+    status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/revoke",
         _phone(cert, {"cert": cert}),
-        timeout=50,
+        50,
     )
     if 300 <= status < 400:
         raise SystemExit(f"revoke answered with a redirect: {status} {body!r}")

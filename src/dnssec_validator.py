@@ -199,7 +199,8 @@ class DohClient(Lookup):
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = response.read()
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError) as exc:
+            # A timeout while reading the body is TimeoutError, not URLError.
             raise LookupError(f"resolver request failed: {exc}") from exc
         try:
             decoded = json.loads(payload.decode("utf-8"))
