@@ -16,5 +16,4 @@ exec su-exec ity:ity /usr/bin/gunicorn \
   -c /app/gunicorn.conf.py \
   --control-socket=/run/gunicorn.ctl \
   --workers 2 \
-  --timeout 30 \
   cert_issuer.wsgi:app

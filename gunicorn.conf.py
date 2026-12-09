@@ -19,8 +19,9 @@ from cert_issuer.config import HTTP_PORT, PROTECTED_HTTP_PORT  # noqa: E402
 
 bind = [f"0.0.0.0:{HTTP_PORT}", f"0.0.0.0:{PROTECTED_HTTP_PORT}"]
 workers = 2
-# A DNSSEC walk is several lookups. 30 seconds is tight for that.
-timeout = 60
+# A DNSSEC walk is several lookups. A slow read waits 8 seconds.
+# The worker has to outlast that walk, or the client sees HTTP 500.
+timeout = 120
 graceful_timeout = 10
 keepalive = 2
 pidfile = None

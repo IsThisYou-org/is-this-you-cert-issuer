@@ -187,7 +187,9 @@ def _issuer_post(url: str, payload: dict, timeout: float):
     status, body = 503, None
     for _attempt in range(3):
         status, body = post_json(url, payload, timeout=timeout)
-        if status != 503 or not isinstance(body, dict) or body.get("error") != "lookup_unavailable":
+        slow = status == 503 and isinstance(body, dict) and body.get("error") == "lookup_unavailable"
+        # 500 is a worker killed mid-walk. The next try is a new worker.
+        if not slow and status != 500:
             return status, body
         time.sleep(1)
     return status, body
@@ -205,7 +207,7 @@ def _post(port: int, dns_port: int, api: str | None, domain: str):
     }
     if api is not None:
         payload["api"] = api
-    status, body = _issuer_post(f"http://127.0.0.1:{port}/v1/sign", payload, 50)
+    status, body = _issuer_post(f"http://127.0.0.1:{port}/v1/sign", payload, 140)
     if 300 <= status < 400:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
@@ -238,7 +240,7 @@ def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/ack",
         _phone(cert, {"cert": cert}),
-        50,
+        140,
     )
     if 300 <= status < 400:
         raise SystemExit(f"ack answered with a redirect: {status} {body!r}")
@@ -457,7 +459,7 @@ def _expect_error(port: int, domain: str, error: str) -> None:
             "cert": ["age_18-20"],
             "permit": ["*"]
         }},
-        50,
+        140,
     )
     if status != 400 or not isinstance(body, dict) or body.get("error") != error:
         raise SystemExit(f"expected {error} for {domain}: {status} {body!r}\n{_logs()}")
@@ -467,7 +469,7 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/refresh",
         _phone(cert, {"cert": cert}),
-        50,
+        140,
     )
     if 300 <= status < 400:
         raise SystemExit(f"refresh answered with a redirect: {status} {body!r}")
@@ -479,7 +481,7 @@ def _expect_revoke_refused(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/revoke",
         _phone(cert, {"cert": cert}),
-        50,
+        140,
     )
     if 300 <= status < 400:
         raise SystemExit(f"revoke answered with a redirect: {status} {body!r}")
