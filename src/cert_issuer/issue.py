@@ -3,11 +3,13 @@
 The issuer generates a fresh ES384 key for the cert, signs with it, and
 drops the private key in the same function. The private key is not
 stored, logged, or returned. The public-key TXT waits on the pending
-list until ``POST /v1/certs/ack``.
+list until ``POST /v1/ack``.
 
-Ack, refresh, and revoke are Signed Objects. That signature is from a
-single-use key the phone holds, published under the object's ``issuer``.
-The issuer keeps no cert store. The new key waits for its own ack.
+Ack, refresh, and holder revoke are Signed Objects. That signature is
+from a single-use key the phone holds, published under the object's
+``issuer``. Operator revoke is plain JSON, ``pubkey`` and optionally
+``expiry``, and is not a Signed Object. The issuer keeps no cert store.
+The new key waits for its own ack.
 """
 
 from __future__ import annotations
@@ -48,18 +50,20 @@ from dnssec_validator import (
     normalise_name,
 )
 from cert_issuer.jcs import canonicalize
-from cert_issuer.names import decode, generate, verify
+from cert_issuer.names import decode, fnv1a32, generate, verify
 from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.rdap import registration_time
 from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
-from cert_issuer.spool import decode_job, encode_job, pending, queue_delete, submit
+from cert_issuer.spool import decode_job, encode_job, jobs_for_owner, pending, queue_delete, submit
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
 # Client claims belong in payload. These are the only other request fields.
 # The issuer generates the cert key. The request has no public key.
 _TOP_LEVEL = frozenset({"payload", "lifetime", "api"})
-# Ack, refresh, and revoke are Signed Objects. The same fields, one check.
+# Ack, refresh, and holder revoke are Signed Objects. The same fields, one check.
 _SIGNED_FIELDS = frozenset({"pubkey", "issuer", "start", "expiry", "payload", "sig"})
+# Operator revoke. ``expiry`` is a sanity check against ``rename_at``.
+_OPERATOR_FIELDS = frozenset({"pubkey", "expiry"})
 _ACK_PAYLOAD = frozenset({"cert"})
 _REFRESH_PAYLOAD = frozenset({"cert", "lifetime"})
 # A phone Signed Object lives at most one hour.
@@ -68,7 +72,7 @@ _SIGNED_WINDOW = 3600
 _LIST_FIELDS = ("cert", "permit")
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _HTTPS = "https://"
-_REFRESH_PATH = "/v1/certs/refresh"
+_REFRESH_PATH = "/v1/refresh"
 
 # A real resolver is a ``dnssec_validator.Lookup``. Issuer tests pass a callable.
 
@@ -347,6 +351,125 @@ def revoke_pending(
     _same_holder(signed, cert)
     store.delete(label)
     return {"pubkey": cert["pubkey"]}
+
+
+def operator_revoke(body: object, settings: Settings) -> dict:
+    """Delete a cert key without the holder's signature.
+
+    The body is ``pubkey`` (``<4x8>[.server_id]``) and, while the spool
+    job still has ``rename_at``, ``expiry``. That second field must
+    equal ``rename_at``, which is the cert expiry. The de-spooler
+    removes ``rename_at`` when it moves the key to the ``exp-`` name.
+    Once that field is gone, ``expiry`` is not checked. A pending
+    unpublished cert still has ``rename_at`` in its job, so the same
+    check applies, and the pending file is dropped.
+    """
+
+    if not isinstance(body, dict):
+        raise IssueError(400, "bad_request", "JSON body must be an object")
+    unknown = sorted(key for key in body if key not in _OPERATOR_FIELDS)
+    if unknown:
+        raise IssueError(400, "bad_request", "unknown field: " + ", ".join(unknown))
+    if "pubkey" not in body:
+        raise IssueError(400, "bad_request", "pubkey is required")
+    pubkey = _operator_pubkey(body["pubkey"], settings)
+    supplied = _operator_expiry(body)
+    label = pubkey.split(".", 1)[0]
+    store = PendingStore(settings.pending_dir)
+    record = store.get(label)
+    pending_job = _pending_operator_job(record)
+    owner = full_key_name(pubkey, settings.issuer)
+    published = jobs_for_owner((settings.spool_dir, settings.live_dir), owner)
+    if pending_job is None and not published:
+        raise IssueError(400, "cert_key_invalid", "no cert with this pubkey is published or pending")
+    _require_operator_expiry(supplied, pending_job, published)
+    if published and queue_delete((settings.spool_dir, settings.live_dir), owner) == 0:
+        raise IssueError(400, "cert_key_invalid", "no cert with this pubkey is published or pending")
+    if pending_job is not None:
+        store.delete(label)
+    return {"pubkey": pubkey}
+
+
+def _operator_pubkey(pubkey: object, settings: Settings) -> str:
+    """The cert pubkey, ``<4x8>[.server_id]``, for this server's zone."""
+
+    if not isinstance(pubkey, str) or pubkey == "":
+        raise IssueError(400, "bad_request", "pubkey is required")
+    label, dot, rest = pubkey.partition(".")
+    if settings.server_id == "":
+        if dot:
+            raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    elif rest != settings.server_id:
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    decoded = decode(label)
+    if decoded is None:
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    _stamp, server_hash = decoded
+    if server_hash != fnv1a32(settings.zone):
+        raise IssueError(400, "not_our_cert", "the cert was not issued by this server")
+    return pubkey
+
+
+def _operator_expiry(body: dict) -> int | None:
+    """The sanity-check expiry, or None when the field was omitted.
+
+    A present value is always a whole number of Unix seconds. After
+    ``rename_at`` has been removed the number is not compared.
+    """
+
+    if "expiry" not in body:
+        return None
+    expiry = body["expiry"]
+    if isinstance(expiry, bool) or not isinstance(expiry, int):
+        raise IssueError(400, "bad_request", "expiry must be a whole number of Unix seconds")
+    return expiry
+
+
+def _pending_operator_job(record):
+    """The unpublished job, or None when this id is not waiting to be published."""
+
+    if record is None or record.acked or record.job is None:
+        return None
+    try:
+        job = decode_job(Path("pending"), record.job)
+    except ValueError:
+        return None
+    if _stored_rename_at(job.document) is None:
+        raise IssueError(400, "cert_key_invalid", "the pending cert has no expiry")
+    return job
+
+
+def _require_operator_expiry(supplied: int | None, pending_job, published: list) -> None:
+    """Before expiry, ``expiry`` must equal every stored ``rename_at``.
+
+    ``rename_at`` still on the job means the de-spooler has not moved
+    the key yet. That includes a pending cert, which the de-spooler
+    never sees. When every published job has had ``rename_at`` removed,
+    and there is no pending job, the check is skipped.
+    """
+
+    stored: list[int] = []
+    if pending_job is not None:
+        when = _stored_rename_at(pending_job.document)
+        if when is not None:
+            stored.append(when)
+    for job in published:
+        when = _stored_rename_at(job.document)
+        if when is not None:
+            stored.append(when)
+    if not stored:
+        return
+    if supplied is None:
+        raise IssueError(400, "expiry_required", "expiry is required before the cert expiry")
+    if any(item != supplied for item in stored):
+        raise IssueError(400, "expiry_mismatch", "expiry does not match the cert expiry")
+
+
+def _stored_rename_at(document: dict) -> int | None:
+    when = document.get("rename_at")
+    if isinstance(when, bool) or not isinstance(when, int):
+        return None
+    return when
 
 
 def full_key_name(pubkey: str, issuer: str) -> str:

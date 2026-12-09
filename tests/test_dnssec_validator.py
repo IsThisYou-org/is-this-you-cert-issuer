@@ -14,9 +14,11 @@ import dns.rrset
 
 from dnssec_validator import (
     BadSignature,
+    DohClient,
     DsMismatch,
     DsNotAuthenticated,
     ExpiredSignature,
+    LookupError,
     LookupRR,
     LookupResponse,
     TldMissingAtRoot,
@@ -224,3 +226,13 @@ def test_ds_dnskey_mismatch(mode):
         authenticate_parent(api, _settings(now, anchors), apex)
     assert raised.value.error == "parent_chain_invalid"
     assert "does not match" in raised.value.message
+
+
+def test_doh_read_timeout_is_a_lookup_error(monkeypatch):
+
+    def timed_out(*_args, **_kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("dnssec_validator.urllib.request.urlopen", timed_out)
+    with pytest.raises(LookupError):
+        DohClient("https://api.example").query("example.com", "DS")

@@ -17,28 +17,33 @@ from cert_issuer.names import generate
 from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, issued, proof, settings, signed_ds
+from tests.helpers import claim, issued, proof, protected_client, public_client, settings, signed_ds
 
 _NOW = 1_700_000_000
+
+
+def _clients(cfg, lookup):
+    app = create_app(cfg, check_dns=lambda: True, lookup=lookup)
+    return public_client(app), protected_client(app)
 
 
 def test_ack_in_time_publishes_and_repeat_is_harmless(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    issued_body = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    public, protected = _clients(cfg, lookup)
+    issued_body = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
     assert isinstance(issued_body["sig"], str) and issued_body["sig"]
     assert "key" not in issued_body
     assert pending(cfg.spool_dir) == []
     signed = issued_body
 
-    first = client.post("/v1/certs/ack", json=_proof(user, user_name, signed))
+    first = public.post("/v1/ack", json=_proof(user, user_name, signed))
     assert first.status_code == 200
     assert first.headers.get("Location") is None
     assert first.get_json() == {"pubkey": signed["pubkey"]}
     assert len(pending(cfg.spool_dir)) == 1
 
-    again = client.post("/v1/certs/ack", json=_proof(user, user_name, signed))
+    again = public.post("/v1/ack", json=_proof(user, user_name, signed))
     assert again.status_code == 200
     assert again.get_json()["pubkey"] == signed["pubkey"]
     assert len(pending(cfg.spool_dir)) == 1
@@ -47,14 +52,14 @@ def test_ack_in_time_publishes_and_repeat_is_harmless(tmp_path):
 def test_late_ack_is_rejected_and_dropped(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    public, protected = _clients(cfg, lookup)
+    cert = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
     path = cfg.pending_dir / cert["pubkey"].split(".", 1)[0]
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["issued_at"] = _NOW - ACK_WINDOW - 1
     path.write_text(json.dumps(stored), encoding="utf-8")
 
-    late = client.post("/v1/certs/ack", json=_proof(user, user_name, cert))
+    late = public.post("/v1/ack", json=_proof(user, user_name, cert))
     assert late.status_code == 400
     assert late.get_json()["error"] == "ack_late"
     assert not path.exists()
@@ -64,10 +69,10 @@ def test_late_ack_is_rejected_and_dropped(tmp_path):
 def test_unknown_key_and_bad_signature(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    public, protected = _clients(cfg, lookup)
     other = generate("iss1.example.com", _NOW)
-    unknown = client.post(
-        "/v1/certs/ack",
+    unknown = public.post(
+        "/v1/ack",
         json=_proof(user, user_name, {
             "pubkey": f"{other}.iss1",
             "payload": _payload(),
@@ -77,11 +82,11 @@ def test_unknown_key_and_bad_signature(tmp_path):
     assert unknown.status_code == 400
     assert unknown.get_json()["error"] == "ack_unknown"
 
-    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    cert = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
     signed = cert
     body = _proof(user, user_name, signed)
     body["sig"] = "A" * 88
-    bad = client.post("/v1/certs/ack", json=body)
+    bad = public.post("/v1/ack", json=body)
     assert bad.status_code == 400
     assert bad.get_json()["error"] == "bad_signature"
     assert pending(cfg.spool_dir) == []
@@ -91,15 +96,15 @@ def test_unknown_key_and_bad_signature(tmp_path):
 def test_revoke_while_pending_drops_the_entry(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
-    revoked = client.post("/v1/certs/revoke", json=_proof(user, user_name, cert))
+    public, protected = _clients(cfg, lookup)
+    cert = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
+    revoked = public.post("/v1/revoke", json=_proof(user, user_name, cert))
     assert revoked.status_code == 200
     assert revoked.get_json() == {"pubkey": cert["pubkey"]}
     assert not (cfg.pending_dir / cert["pubkey"].split(".", 1)[0]).exists()
     assert pending(cfg.spool_dir) == []
 
-    later = client.post("/v1/certs/ack", json=_proof(user, user_name, cert))
+    later = public.post("/v1/ack", json=_proof(user, user_name, cert))
     assert later.status_code == 400
     assert later.get_json()["error"] == "ack_unknown"
 
@@ -107,13 +112,13 @@ def test_revoke_while_pending_drops_the_entry(tmp_path):
 def test_pending_list_survives_a_new_process(tmp_path):
     cfg = settings(tmp_path)
     user, user_name, lookup = _domain_key()
-    first = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    cert = first.post("/v1/certs", json={"payload": _payload()}).get_json()
+    first = protected_client(create_app(cfg, check_dns=lambda: True, lookup=lookup))
+    cert = first.post("/v1/sign", json={"payload": _payload()}).get_json()
     label = cert["pubkey"].split(".", 1)[0]
     assert PendingStore(cfg.pending_dir).get(label) is not None
 
-    second = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    acked = second.post("/v1/certs/ack", json=_proof(user, user_name, cert))
+    second = public_client(create_app(cfg, check_dns=lambda: True, lookup=lookup))
+    acked = second.post("/v1/ack", json=_proof(user, user_name, cert))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == 1
     assert PendingStore(cfg.pending_dir).get(label).acked
@@ -146,8 +151,10 @@ def test_signed_object_window(tmp_path):
 
 def test_ack_library_clock_rejects_a_late_request(tmp_path):
     cfg = settings(tmp_path)
-    client = create_app(cfg, check_dns=lambda: True, lookup=signed_ds).test_client()
-    cert = client.post("/v1/certs", json={"payload": _payload()}).get_json()
+    cert = protected_client(create_app(cfg, check_dns=lambda: True, lookup=signed_ds)).post("/v1/sign",
+                                                                                            json={
+                                                                                                "payload": _payload()
+                                                                                            }).get_json()
     user, user_name, lookup = _domain_key()
     late = int(cert["start"]) + ACK_WINDOW + 1
     with pytest.raises(IssueError) as caught:
@@ -176,15 +183,15 @@ def test_refresh_key_waits_for_its_own_ack(tmp_path):
     )
     submit(cfg.spool_dir, job)
     user, user_name, lookup = _domain_key(cert, job)
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
+    client = public_client(create_app(cfg, check_dns=lambda: True, lookup=lookup))
     before = len(pending(cfg.spool_dir))
-    refreshed = client.post("/v1/certs/refresh", json=_proof(user, user_name, cert, lifetime=30))
+    refreshed = client.post("/v1/refresh", json=_proof(user, user_name, cert, lifetime=30))
     assert refreshed.status_code == 201
     body = refreshed.get_json()
     assert body["pubkey"] != cert["pubkey"]
     assert isinstance(body["sig"], str) and body["sig"]
     assert len(pending(cfg.spool_dir)) == before
-    acked = client.post("/v1/certs/ack", json=_proof(user, user_name, body))
+    acked = client.post("/v1/ack", json=_proof(user, user_name, body))
     assert acked.status_code == 200
     assert len(pending(cfg.spool_dir)) == before + 1
     key_id = body["pubkey"].split(".", 1)[0]

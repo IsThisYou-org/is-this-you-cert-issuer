@@ -23,7 +23,7 @@ from cert_issuer.names import generate
 from cert_issuer.record import ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, issued, proof, settings, signed_ds
+from tests.helpers import claim, issued, proof, public_client, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -410,9 +410,9 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     app = create_app(cfg, check_dns=lambda: True, lookup=lookup)
-    client = app.test_client()
+    client = public_client(app)
     response = client.post(
-        "/v1/certs/refresh",
+        "/v1/refresh",
         json=_request(user, user_name, cert, lifetime=20, now=int(__import__("time").time())),
     )
     assert response.status_code == 201
@@ -424,7 +424,7 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert "key" not in body
     assert pending(cfg.spool_dir) == []
 
-    slash = client.post("/v1/certs/refresh/", json={})
+    slash = client.post("/v1/refresh/", json={})
     assert slash.status_code not in (301, 302, 303, 307, 308)
     assert slash.status_code == 400
 

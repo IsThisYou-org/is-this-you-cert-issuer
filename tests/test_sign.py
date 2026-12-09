@@ -57,7 +57,7 @@ def test_round_trip_and_record(tmp_path):
     assert cert["issuer"] == "example.com"
     assert cert["api"] == "api"
     assert api_url(cert["api"], cert["issuer"]) == "https://api.example.com"
-    assert refresh_url(cert["api"], cert["issuer"]) == "https://api.example.com/v1/certs/refresh"
+    assert refresh_url(cert["api"], cert["issuer"]) == "https://api.example.com/v1/refresh"
     assert cert["start"] == _NOW
     assert cert["expiry"] == _NOW + 90
     assert cert["payload"]["domain"] == "signed.example"
@@ -377,7 +377,7 @@ def test_client_api_is_signed_unchanged(tmp_path):
     bare, _job = _issue(tmp_path, _body(api="api.example.com"))
     assert bare["api"] == "api.example.com"
     assert api_url(bare["api"], "example.com") == "https://api.example.com"
-    assert refresh_url(bare["api"], "example.com") == "https://api.example.com/v1/certs/refresh"
+    assert refresh_url(bare["api"], "example.com") == "https://api.example.com/v1/refresh"
     assert "reqid" not in bare
 
     label, _job = _issue(tmp_path, _body(api="shop"))

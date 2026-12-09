@@ -17,7 +17,7 @@ from cert_issuer.names import generate
 from cert_issuer.record import ISSUER_ALG, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
-from tests.helpers import claim, issued, proof, settings, signed_ds
+from tests.helpers import claim, issued, proof, public_client, settings, signed_ds
 
 _NOW = 1_700_000_000
 
@@ -94,14 +94,15 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
             return _rows(_user_txt(user.public_key()))
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
-    client = create_app(cfg, check_dns=lambda: True, lookup=lookup).test_client()
-    response = client.post("/v1/certs/revoke",
-                           json=_request(user, user_name, cert, now=int(__import__("time").time())))
+    client = public_client(create_app(cfg, check_dns=lambda: True, lookup=lookup))
+    response = client.post("/v1/revoke", json=_request(user, user_name, cert, now=int(__import__("time").time())))
     assert response.status_code == 200
     assert response.headers.get("Location") is None
     assert response.get_json()["pubkey"] == cert["pubkey"]
+    stored = decode_job(pending(cfg.spool_dir)[0], pending(cfg.spool_dir)[0].read_bytes())
+    assert stored.expires_at == 0
 
-    slash = client.post("/v1/certs/revoke/", json={})
+    slash = client.post("/v1/revoke/", json={})
     assert slash.status_code not in (301, 302, 303, 307, 308)
 
 

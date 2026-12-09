@@ -10,26 +10,26 @@ The Key FQDN is `<4x8 key id>` + [`.` + `server_id`] + `.` + `issuer`. Leave out
 
 ```
 docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
-  -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
+  -p 8080:8080 -p 127.0.0.1:8081:8081 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
   is-this-you-cert-issuer
 ```
 
 Write `/opt/data/etc/config.yaml` on that volume before the first start. `issuer` is required. `etc/config.yaml.example` lists the other keys, all of which have defaults.
 
-HTTP is port 8080. Put TLS in front.
+The public port is 8080. Put TLS in front of that port. The protected port is 8081, fixed in code, not a config key. It serves `POST /v1/sign` and operator `POST /v1/revoke`. Do not publish 8081. The TLS shedder and the host firewall must not expose it. The loopback mapping above is only so an operator on this host can reach it.
 
 ```
-curl -s -X POST http://127.0.0.1:8080/v1/certs \
+curl -s -X POST http://127.0.0.1:8081/v1/sign \
   -H 'content-type: application/json' \
   -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
 
 A payload with a non-empty `cert` list must include `payload.domain` and `payload.until`. `domain` is ASCII punycode and must have a DS that validates from the IANA root, or from a Handshake TLD anchor. `until` is the contract end in Unix seconds. `expiry` is not after that. When `cert` is absent or empty, `domain` and `until` are optional and an omitted `lifetime` is one hour.
 
-The response is the cert, including `sig`. The issuer generated that ES384 key, signed with it, and dropped the private key. It is not stored or returned. The TXT is not published until `POST /v1/certs/ack`, a Signed Object whose key is published under `issuer`, in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list.
+The response is the cert, including `sig`. The issuer generated that ES384 key, signed with it, and dropped the private key. It is not stored or returned. The TXT is not published until `POST /v1/ack` on the public port, a Signed Object whose key is published under `issuer`, in the same way as refresh. The deadline is one hour. A repeat ack of a published key succeeds. The issuer publishes only a key id it has on its pending list. `POST /v1/sign` on port 8080 is not found.
 
-Refresh is `POST /v1/certs/refresh` on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `max_lifetime` plus `refresh_grace`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`. The old key stays until the new cert is acked. That ack deletes the old name and the `exp-` name and adds the new key in one update. If the ack never arrives, the old cert carries on. A refresh also checks the domain's RDAP registration date. If it is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. A failed RDAP lookup does not stop the refresh. `color`, when sent, must be `#RRGGBB`. `permit` is only allowed when `cert` is a non-empty list. Otherwise the error is `permit_without_certs`.
+Refresh is `POST /v1/refresh` on the public port, on the `api` host named in the cert being refreshed. Send it there directly. A redirect is a failed refresh, and this service does not answer a refresh with one. The new cert's `api` is the issuer's current `api`. If that endpoint changes, keep the old one serving refreshes for `max_lifetime` plus `refresh_grace`. An expired cert can be refreshed while the `exp-` key is still published and `payload.until` is still ahead. The new cert's `expiry` is still capped at `until`. The old key stays until the new cert is acked. That ack deletes the old name and the `exp-` name and adds the new key in one update. If the ack never arrives, the old cert carries on. A refresh also checks the domain's RDAP registration date. If it is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. A failed RDAP lookup does not stop the refresh. `color`, when sent, must be `#RRGGBB`. `permit` is only allowed when `cert` is a non-empty list. Otherwise the error is `permit_without_certs`.
 
 ## Record
 
@@ -39,9 +39,9 @@ TXT at the Key FQDN. Two strings:
 "ES384" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). Every signature is ES384, P-384, SHA-384, algorithm 14. Ack, refresh, and revoke are Signed Objects: `pubkey`, `issuer`, `start`, `expiry` (at most one hour after `start`), `payload`, and `sig`. `issuer` is the domain the holder's key is published under.
+`sig` in the JSON is standard base64 of raw `r || s` (48 + 48 bytes). Every signature is ES384, P-384, SHA-384, algorithm 14. Ack, refresh, and holder revoke are Signed Objects: `pubkey`, `issuer`, `start`, `expiry` (at most one hour after `start`), `payload`, and `sig`. `issuer` is the domain the holder's key is published under. Operator revoke is not a Signed Object.
 
-The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `refresh_grace` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/certs/revoke` on the cert's `api` host, with the same proof as refresh and no redirect. A revoked cert cannot be refreshed.
+The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. At `expiry` one DNS update deletes that name and adds the same TXT, with the same TTL, at `exp-` plus the first label. That name stays for `refresh_grace` (30 days by default), then it is deleted. A lookup of the cert's own key name is NXDOMAIN after `expiry`. Verifiers MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Revocation deletes whichever name is published, immediately. That TTL is then the longest a deletion takes to be seen: 5 minutes for a cert of a day or longer, and 60 seconds for a shorter one. A negative answer is cached for the SOA TTL, also 300 seconds. A holder asks with `POST /v1/revoke` on port 8080, on the cert's `api` host, with the same proof as refresh and no redirect. An operator asks with `POST /v1/revoke` on port 8081. That body is `pubkey` (the cert pubkey) and, while the job still has `rename_at`, `expiry` equal to that value. After the de-spooler removes `rename_at`, `pubkey` alone is enough and `expiry` is not checked. Operator revoke also drops a pending cert that was never published. The domain is not sent. A revoked cert cannot be refreshed. Port 8080 does not accept an operator revoke.
 
 ## Config
 
