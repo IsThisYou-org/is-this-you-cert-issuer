@@ -120,17 +120,15 @@ def submit(spool_dir: Path, payload: bytes) -> Path:
     return Path(placeholder_name)
 
 
-def queue_delete(directories, owner: str) -> int:
-    """Mark every job for ``owner`` expired so the de-spooler deletes it.
+def jobs_for_owner(directories, owner: str) -> list[SpoolJob]:
+    """Spool and live jobs whose live name or ``exp-`` name is ``owner``.
 
-    ``owner`` is the cert's Key FQDN. A job matches on that live name
-    and on the ``exp-`` name. ``expires_at`` of 0 is already in the past,
-    so the next pass deletes whichever of the two names is published.
-    Returns how many job files were updated.
+    ``owner`` is the cert's Key FQDN. A renamed job still matches,
+    because ``live_name`` is left in place when ``rename_at`` is removed.
     """
 
     wanted = dns.name.from_text(owner)
-    updated = 0
+    found: list[SpoolJob] = []
     for directory in directories:
         if not isinstance(directory, Path) or not directory.is_dir():
             continue
@@ -141,10 +139,24 @@ def queue_delete(directories, owner: str) -> int:
                 job = decode_job(path, path.read_bytes())
             except (OSError, ValueError):
                 continue
-            if not any(_same_owner(item, wanted) for item in _job_names(job.document)):
-                continue
-            replace_job(path, job, expires_at=0)
-            updated += 1
+            if any(_same_owner(item, wanted) for item in _job_names(job.document)):
+                found.append(job)
+    return found
+
+
+def queue_delete(directories, owner: str) -> int:
+    """Mark every job for ``owner`` expired so the de-spooler deletes it.
+
+    ``owner`` is the cert's Key FQDN. A job matches on that live name
+    and on the ``exp-`` name. ``expires_at`` of 0 is already in the past,
+    so the next pass deletes whichever of the two names is published.
+    Returns how many job files were updated.
+    """
+
+    updated = 0
+    for job in jobs_for_owner(directories, owner):
+        replace_job(job.path, job, expires_at=0)
+        updated += 1
     return updated
 
 

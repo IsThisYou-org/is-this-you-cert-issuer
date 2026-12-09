@@ -13,7 +13,7 @@ def test_redirect_is_not_followed():
     class Handler(BaseHTTPRequestHandler):
 
         def do_POST(self):
-            if self.path == "/v1/certs/refresh":
+            if self.path == "/v1/refresh":
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landed")
                 self.send_header("Content-Length", "0")
@@ -35,7 +35,7 @@ def test_redirect_is_not_followed():
     thread.start()
     try:
         port = server.server_address[1]
-        status, body = post_json(f"http://127.0.0.1:{port}/v1/certs/refresh", {"cert": {}})
+        status, body = post_json(f"http://127.0.0.1:{port}/v1/refresh", {"cert": {}})
     finally:
         server.shutdown()
         thread.join(timeout=2)

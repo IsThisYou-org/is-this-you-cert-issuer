@@ -36,22 +36,41 @@ info:
     in the cert is NXDOMAIN after `expiry`. Revocation deletes whichever
     of the two names is published, immediately.
 
+    Port 8080 is the public holder API. Port 8081 is the protected
+    operator API and must not be published. The TLS shedder and the
+    host firewall must not expose 8081.
+
 servers:
   - url: http://127.0.0.1:8080
-    description: Container HTTP port. TLS is ended by a shedder in front.
+    description: |
+      Public holder port. TLS is ended by a shedder in front.
+      Refresh, ack, and holder revoke.
+  - url: http://127.0.0.1:8081
+    description: |
+      Protected operator port. Hard-coded, not a config key.
+      Do not publish this port. The TLS shedder and the host
+      firewall must not expose it. Sign and operator revoke.
 
 paths:
-  /v1/certs:
+  /v1/sign:
     post:
-      operationId: issueCert
+      operationId: signCert
       summary: Sign a cert and hold its key until ack
+      servers:
+        - url: http://127.0.0.1:8081
+          description: |
+            Protected port only. A request on port 8080 is HTTP 404.
+            Do not publish this port.
       description: |
+        Served only on the protected port. The public port answers
+        HTTP 404 and does not sign.
+
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
         The issuer generates a fresh ES384 key, signs the cert, and drops
         the private key. The response includes `sig`. The request has no `key`.
-        The TXT is not published until `POST /v1/certs/ack`.
+        The TXT is not published until `POST /v1/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
         `expiry` is `start` plus `lifetime`, and not after
@@ -76,7 +95,7 @@ paths:
         A bad signature is `dnssec_bogus`. A timeout or upstream failure
         is HTTP 503 `lookup_unavailable`, which is not a rejection.
 
-        The response does not publish the key. `POST /v1/certs/ack`
+        The response does not publish the key. `POST /v1/ack`
         writes the spool file. The TXT record appears a moment later.
       requestBody:
         required: true
@@ -100,7 +119,7 @@ paths:
         "201":
           description: |
             The signed cert. The private key is not returned. The key TXT
-            is not published until `/v1/certs/ack`.
+            is not published until `/v1/ack`.
           content:
             application/json:
               schema:
@@ -153,6 +172,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "404":
+          description: This operation is not served on the public port.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           description: |
             The DNSSEC lookup did not complete. This is not a rejection
@@ -168,15 +193,18 @@ paths:
                     error: lookup_unavailable
                     message: the DNSSEC lookup did not complete
 
-  /v1/certs/refresh:
+  /v1/refresh:
     post:
       operationId: refreshCert
       summary: Refresh a cert the issuer already signed
+      servers:
+        - url: http://127.0.0.1:8080
+          description: Public port only. The protected port answers HTTP 404.
       description: |
-        The app POSTs straight to the `api` endpoint named in the cert
-        being refreshed, at path `/v1/certs/refresh`. Clients must not
-        follow an HTTP redirect. A redirect is a failed refresh. This
-        operation never responds with a redirect.
+        Public port only. The app POSTs straight to the `api` endpoint
+        named in the cert being refreshed, at path `/v1/refresh`. Clients
+        must not follow an HTTP redirect. A redirect is a failed refresh.
+        This operation never responds with a redirect.
 
         The body carries the old signed cert and a signature from one
         of the user's single-use keys published under the Signed Object's `issuer`.
@@ -302,6 +330,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "404":
+          description: This operation is not served on the protected port.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           description: |
             The DNSSEC lookup did not complete. This is not a rejection
@@ -311,15 +345,18 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  /v1/certs/ack:
+  /v1/ack:
     post:
       operationId: ackCert
       summary: Publish a cert key after the app proves it holds it
+      servers:
+        - url: http://127.0.0.1:8080
+          description: Public port only. The protected port answers HTTP 404.
       description: |
-        Posted to this service as a Signed Object. `pubkey` and `sig`
+        Public port only. Posted as a Signed Object. `pubkey` and `sig`
         are a single-use key published under `issuer`, checked
-        with the same DNSSEC walk as refresh and revoke. Clients must
-        not follow a redirect. This operation never responds with one.
+        with the same DNSSEC walk as refresh and holder revoke. Clients
+        must not follow a redirect. This operation never responds with one.
 
         The issuer publishes a TXT only for a `<4x8>` id on its pending
         list. The TXT is the one it stored at issue, not data from this
@@ -390,22 +427,50 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "404":
+          description: This operation is not served on the protected port.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
-  /v1/certs/revoke:
+  /v1/revoke:
     post:
       operationId: revokeCert
-      summary: Delete a cert's published key
+      summary: Delete a cert key
+      servers:
+        - url: http://127.0.0.1:8080
+          description: |
+            Holder revoke. The body is a Signed Object carrying the full cert.
+        - url: http://127.0.0.1:8081
+          description: |
+            Operator revoke. Plain JSON, `pubkey` and optionally `expiry`.
+            Do not publish this port.
       description: |
-        Sent directly to the `api` host in the cert, path `/v1/certs/revoke`.
+        The same path on both ports. The port chooses which revoke runs.
         Clients must not follow a redirect. This operation never responds
         with one.
 
-        Authentication matches refresh: the old cert must be one this
-        issuer signed, and `sig` must validate under a single-use key
-        published at `issuer`. There is no `lifetime` and no
-        `reqid`. No new cert is issued.
+        On port 8080 the body is a holder Signed Object. Authentication
+        matches refresh: the cert must be one this issuer signed, and
+        `sig` must validate under a single-use key published at `issuer`.
+        `payload` holds only the full cert. No new cert is issued.
+        A pending unpublished cert is dropped after that same check.
+        An operator-shaped body on this port does not revoke.
 
-        Revocation deletes the key TXT immediately: the cert's name
+        On port 8081 the body is `pubkey` (the cert pubkey,
+        `<4x8>[.server_id]`) and optionally `expiry` (Unix seconds).
+        The operator does not send the cert and does not sign with the
+        holder's key. The domain is not sent, stored, or checked.
+        While the job still stores `rename_at`, `expiry` is required
+        and must equal it. Missing is `expiry_required`. Different is
+        `expiry_mismatch`. The de-spooler removes `rename_at` when it
+        moves the key to the `exp-` name. After that, `expiry` may be
+        present or absent and is not compared. A pending unpublished
+        cert still has `rename_at`, so the check applies, and the
+        pending file is dropped.
+
+        Either revoke deletes the key TXT immediately: the cert's name
         before `expiry`, or the `exp-` name during the grace period.
         One update deletes both, so a revoke during the rename still
         clears the key. The scheduled delete of the `exp-` name at
@@ -427,10 +492,12 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/RevokeRequest"
+              oneOf:
+                - $ref: "#/components/schemas/RevokeRequest"
+                - $ref: "#/components/schemas/OperatorRevoke"
             examples:
-              revoke:
-                summary: Revoke with a holder Signed Object
+              holder:
+                summary: Holder revoke on port 8080
                 value:
                   pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z
                   issuer: shop.example
@@ -449,6 +516,15 @@ paths:
                         cert: ["age_18-20"]
                       sig: AAAA
                   sig: AAAA
+              operator:
+                summary: Operator revoke on port 8081 before expiry
+                value:
+                  pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
+                  expiry: 1700086400
+              operatorAfter:
+                summary: Operator revoke on port 8081 after rename_at is removed
+                value:
+                  pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
       responses:
         "200":
           description: |
@@ -463,7 +539,10 @@ paths:
                   pubkey:
                     type: string
         "400":
-          description: The revoke was refused. An already-deleted key is `cert_key_invalid`.
+          description: |
+            The revoke was refused. An already-deleted key is `cert_key_invalid`.
+            Before `rename_at` is removed, a missing operator `expiry` is
+            `expiry_required` and a different value is `expiry_mismatch`.
           content:
             application/json:
               schema:
@@ -474,6 +553,16 @@ paths:
                   value:
                     error: cert_key_invalid
                     message: the cert's published key did not validate
+                expiryRequired:
+                  summary: operator expiry was omitted before the rename
+                  value:
+                    error: expiry_required
+                    message: expiry is required before the cert expiry
+                expiryMismatch:
+                  summary: operator expiry was not rename_at
+                  value:
+                    error: expiry_mismatch
+                    message: expiry does not match the cert expiry
         "413":
           description: The body is larger than 8192 bytes.
           content:
@@ -491,6 +580,11 @@ paths:
     get:
       operationId: health
       summary: Process and DNS are up
+      servers:
+        - url: http://127.0.0.1:8080
+          description: Public port.
+        - url: http://127.0.0.1:8081
+          description: Protected port. Health does not make this port public.
       responses:
         "200":
           description: Knot answered SOA for this server's zone.
@@ -540,7 +634,7 @@ components:
             If omitted, the cert `api` is `api`.
             A missing scheme means `https://` when a URL is built.
             A value that ends with a dot is `trailing_dot`.
-            Clients POST the refresh straight to this host at `/v1/certs/refresh`
+            Clients POST the refresh straight to this host at `/v1/refresh`
             and must not follow a redirect.
           examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
@@ -551,7 +645,8 @@ components:
       required: [pubkey, issuer, api, start, expiry, payload]
       additionalProperties: false
       description: |
-        Issue and refresh response. The app adds `sig` before ack.
+        Issue and refresh response, including `sig`. The issuer signed
+        the cert and dropped the private key.
       properties:
         pubkey:
           $ref: "#/components/schemas/Cert/properties/pubkey"
@@ -620,7 +715,7 @@ components:
           type: string
           description: |
             Endpoint the app goes to when it needs the cert refreshed.
-            POST `/v1/certs/refresh` on that host, directly.
+            POST `/v1/refresh` on that host, directly.
             Clients must not follow an HTTP redirect. A redirect is a failed refresh.
             This service does not answer a refresh with a redirect.
             No dot means a label under `issuer`. A dot means a full host.
@@ -730,7 +825,7 @@ components:
       required: [pubkey, issuer, start, expiry, payload, sig]
       description: |
         The same Signed Object as ack. Sent directly to the `api` host in
-        `payload.cert`, path `/v1/certs/refresh`. Do not follow a redirect.
+        `payload.cert`, path `/v1/refresh`. Do not follow a redirect.
         The issuer generates the new key. `payload.lifetime` is optional.
       properties:
         pubkey:
@@ -765,8 +860,9 @@ components:
       additionalProperties: false
       required: [pubkey, issuer, start, expiry, payload, sig]
       description: |
-        The same Signed Object as ack. `payload` holds only `cert`.
-        Sent directly to the `api` host in that cert, path `/v1/certs/revoke`.
+        Holder revoke on port 8080. The same Signed Object as ack.
+        `payload` holds only `cert`. Sent directly to the `api` host
+        in that cert, path `/v1/revoke`.
       properties:
         pubkey:
           type: string
@@ -786,6 +882,29 @@ components:
         sig:
           type: string
 
+    OperatorRevoke:
+      type: object
+      additionalProperties: false
+      required: [pubkey]
+      description: |
+        Operator revoke on port 8081. `pubkey` is the cert pubkey,
+        `<4x8>[.server_id]`. `expiry` is the cert expiry in Unix seconds.
+        It is required while `rename_at` is still stored, and must equal
+        that value. After the de-spooler removes `rename_at`, `expiry`
+        may be omitted and a number that is present is not compared.
+        The domain is not a field.
+      properties:
+        pubkey:
+          type: string
+          description: Cert pubkey, `<4x8>[.server_id]`.
+          examples: ["dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1"]
+        expiry:
+          type: integer
+          description: |
+            Cert expiry, Unix seconds. Required while `rename_at` is stored.
+            Not compared after that field has been removed.
+          examples: [1700086400]
+
     Error:
       type: object
       required: [error, message]
@@ -803,10 +922,13 @@ components:
             `trailing_dot` when `api` ends with a dot.
             `not_a_list` when `cert` or `permit` is present and is not a list of strings.
             `permit_without_certs` when `permit` is present and `cert` is absent or empty.
-            `not_our_cert` when a refresh cert was not signed by this server.
-            `cert_key_invalid` when the cert's published key did not validate.
+            `not_our_cert` when a cert was not signed by this server, or an operator pubkey is not a 4×8 id for this server.
+            `cert_key_invalid` when the cert's published key did not validate, or an operator pubkey is neither pending nor published.
+            `expiry_required` when an operator revoke omits `expiry` while `rename_at` is still stored.
+            `expiry_mismatch` when an operator `expiry` is not the stored `rename_at`.
             `user_key_not_signed` when the user key has no secure TXT under `issuer`.
-            `bad_signature` when the refresh signature did not verify.
+            `bad_signature` when the holder signature did not verify.
+            `not_found` when a route is requested on the wrong port (HTTP 404).
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
             `domain_reregistered` when a refresh finds an RDAP registration date later than the cert `start` (HTTP 403).
             `bad_request` for other refusals, including `payload.req` and a `color` that is not `#RRGGBB`.

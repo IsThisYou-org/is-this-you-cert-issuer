@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from cert_issuer.config import Settings
+from cert_issuer.config import HTTP_PORT, PROTECTED_HTTP_PORT, Settings
 from cert_issuer.issue import issue_cert
 from cert_issuer.jcs import canonicalize
 from cert_issuer.record import ALGORITHMS
@@ -78,6 +78,32 @@ def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: in
     }
     body["sig"] = sign_cert(private, ALGORITHMS["ES384"], body)["sig"]
     return body
+
+
+class BoundClient:
+    """Flask test client aimed at one listener port."""
+
+    def __init__(self, app, port: int) -> None:
+        self._client = app.test_client()
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    def post(self, path, **kwargs):
+        return self._client.post(path, base_url=self.base_url, **kwargs)
+
+    def get(self, path, **kwargs):
+        return self._client.get(path, base_url=self.base_url, **kwargs)
+
+
+def public_client(app) -> BoundClient:
+    """Holder API on port 8080."""
+
+    return BoundClient(app, HTTP_PORT)
+
+
+def protected_client(app) -> BoundClient:
+    """Operator API on port 8081."""
+
+    return BoundClient(app, PROTECTED_HTTP_PORT)
 
 
 def settings(tmp_path, **overrides) -> Settings:

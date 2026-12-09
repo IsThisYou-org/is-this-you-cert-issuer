@@ -1,4 +1,9 @@
-"""HTTP API. Issue and refresh sign a cert. Ack publishes its key."""
+"""HTTP API.
+
+Port 8080 is the public holder API: refresh, ack, and holder revoke.
+Health and the index are on both ports. Port 8081 is the protected
+operator API: sign and operator revoke. 8081 must not be published.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +17,17 @@ import dns.rcode
 import dns.rdatatype
 from flask import Flask, jsonify, request
 
-from cert_issuer.config import DNS_PORT, MAX_BODY_BYTES, Settings
-from cert_issuer.issue import IssueError, ack_cert, hold_for_ack, issue_cert, refresh_cert, revoke_cert, revoke_pending
+from cert_issuer.config import DNS_PORT, HTTP_PORT, MAX_BODY_BYTES, PROTECTED_HTTP_PORT, Settings
+from cert_issuer.issue import (
+    IssueError,
+    ack_cert,
+    hold_for_ack,
+    issue_cert,
+    operator_revoke,
+    refresh_cert,
+    revoke_cert,
+    revoke_pending,
+)
 from dnssec_validator import DohClient
 
 log = logging.getLogger("cert_issuer")
@@ -44,8 +58,11 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         body["status"] = "degraded"
         return jsonify(body), 503
 
-    @app.post("/v1/certs")
-    def certs():
+    @app.post("/v1/sign")
+    def sign():
+        # Signing is the operator API. The public port must not issue a cert.
+        if _listener() != PROTECTED_HTTP_PORT:
+            return _missing()
         body, failed = _json_body()
         if failed is not None:
             return failed
@@ -61,9 +78,11 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         log.info("cert issued pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
         return jsonify(cert), 201
 
-    @app.post("/v1/certs/refresh")
+    @app.post("/v1/refresh")
     def refresh():
         # No redirect. Callers must not follow one, and this view does not send one.
+        if _listener() != HTTP_PORT:
+            return _missing()
         body, failed = _json_body()
         if failed is not None:
             return failed
@@ -79,9 +98,11 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         log.info("cert refreshed pubkey=%s expiry=%s", cert["pubkey"], cert["expiry"])
         return jsonify(cert), 201
 
-    @app.post("/v1/certs/ack")
+    @app.post("/v1/ack")
     def acknowledge():
         # No redirect. The app posts here directly.
+        if _listener() != HTTP_PORT:
+            return _missing()
         body, failed = _json_body()
         if failed is not None:
             return failed
@@ -96,16 +117,22 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
         log.info("cert acked pubkey=%s", result["pubkey"])
         return jsonify(result), 200
 
-    @app.post("/v1/certs/revoke")
+    @app.post("/v1/revoke")
     def revoke():
-        # No redirect. Callers must not follow one, and this view does not send one.
+        # No redirect. The port chooses holder revoke or operator revoke.
+        port = _listener()
+        if port not in (HTTP_PORT, PROTECTED_HTTP_PORT):
+            return _missing()
         body, failed = _json_body()
         if failed is not None:
             return failed
         try:
-            result = revoke_pending(body, settings, lookup=resolve)
-            if result is None:
-                result = revoke_cert(body, settings, lookup=resolve)
+            if port == PROTECTED_HTTP_PORT:
+                result = operator_revoke(body, settings)
+            else:
+                result = revoke_pending(body, settings, lookup=resolve)
+                if result is None:
+                    result = revoke_cert(body, settings, lookup=resolve)
         except IssueError as exc:
             log.info("revoke refused error=%s", exc.error)
             return jsonify(error=exc.error, message=exc.message), exc.status
@@ -114,6 +141,16 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return jsonify(error="bad_request", message=str(exc)), 400
         log.info("cert revoke queued pubkey=%s", result["pubkey"])
         return jsonify(result), 200
+
+    def _listener() -> int | None:
+        raw = request.environ.get("SERVER_PORT")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _missing():
+        return jsonify(error="not_found", message="not found"), 404
 
     def _json_body():
         content_type = request.content_type or ""

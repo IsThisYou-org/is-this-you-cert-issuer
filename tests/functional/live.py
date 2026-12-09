@@ -60,11 +60,13 @@ def main() -> None:
     try:
         _remove()
         _run()
-        http_port, dns_port = _ports()
-        _wait_health(http_port)
+        public_port, operator_port, dns_port = _ports()
+        _wait_health(public_port)
+        _wait_health(operator_port)
         _check_axfr()
-        _expect_bad_domain(http_port)
-        _expect_error(http_port, UNSIGNED, "domain_not_signed")
+        _expect_sign_refused(public_port)
+        _expect_bad_domain(operator_port)
+        _expect_error(operator_port, UNSIGNED, "domain_not_signed")
         signed_certs = []
         posts = (
             (None, DOMAIN),
@@ -72,12 +74,12 @@ def main() -> None:
             (None, HANDSHAKE),
         )
         for api, domain in posts:
-            cert = _post(http_port, dns_port, api, domain)
+            cert = _post(operator_port, dns_port, api, domain)
             _check_cert_shape(cert, api, domain)
             signed_certs.append(cert)
-        _expect_ack_needs_domain_key(http_port, signed_certs[0])
-        _expect_refresh_refused(http_port, signed_certs[0])
-        _expect_revoke_refused(http_port, signed_certs[0])
+        _expect_ack_needs_domain_key(public_port, signed_certs[0])
+        _expect_refresh_refused(public_port, signed_certs[0])
+        _expect_revoke_refused(public_port, signed_certs[0])
     except Exception:
         logs = _logs()
         raise
@@ -102,6 +104,10 @@ def _run() -> None:
         "NET_BIND_SERVICE",
         "-p",
         "127.0.0.1::8080",
+        # Loopback only, so this test can call the operator port.
+        # Production must not publish 8081.
+        "-p",
+        "127.0.0.1::8081",
         "-p",
         "127.0.0.1::53/tcp",
         "-p",
@@ -147,10 +153,8 @@ def _axfr(dest: str) -> str:
     return result.stdout + result.stderr
 
 
-def _ports() -> tuple[int, int]:
-    http = _one_port("8080/tcp")
-    dns = _one_port("53/udp")
-    return http, dns
+def _ports() -> tuple[int, int, int]:
+    return _one_port("8080/tcp"), _one_port("8081/tcp"), _one_port("53/udp")
 
 
 def _one_port(which: str) -> int:
@@ -185,7 +189,7 @@ def _post(port: int, dns_port: int, api: str | None, domain: str):
     }
     if api is not None:
         payload["api"] = api
-    status, body = post_json(f"http://127.0.0.1:{port}/v1/certs", payload, timeout=50)
+    status, body = post_json(f"http://127.0.0.1:{port}/v1/sign", payload, timeout=50)
     if 300 <= status < 400:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
     if status != 201:
@@ -216,7 +220,7 @@ def _phone(cert: dict, payload: dict) -> dict:
 
 def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
     status, body = post_json(
-        f"http://127.0.0.1:{port}/v1/certs/ack",
+        f"http://127.0.0.1:{port}/v1/ack",
         _phone(cert, {"cert": cert}),
         timeout=50,
     )
@@ -397,10 +401,24 @@ def _remove() -> None:
         shutil.rmtree(DATA, ignore_errors=True)
 
 
+def _expect_sign_refused(port: int) -> None:
+    status, body = post_json(
+        f"http://127.0.0.1:{port}/v1/sign",
+        {"payload": {
+            "domain": DOMAIN,
+            "until": UNTIL,
+            "cert": ["age_18-20"]
+        }},
+        timeout=10,
+    )
+    if status != 404 or not isinstance(body, dict) or body.get("error") != "not_found":
+        raise SystemExit(f"sign on the public port was not refused: {status} {body!r}\n{_logs()}")
+
+
 def _expect_bad_domain(port: int) -> None:
     for domain, needle in (("xn--zz", "decode"), ("xn--qei9934e", "canonical")):
         status, body = post_json(
-            f"http://127.0.0.1:{port}/v1/certs",
+            f"http://127.0.0.1:{port}/v1/sign",
             {"payload": {
                 "domain": domain,
                 "until": UNTIL,
@@ -416,7 +434,7 @@ def _expect_bad_domain(port: int) -> None:
 
 def _expect_error(port: int, domain: str, error: str) -> None:
     status, body = post_json(
-        f"http://127.0.0.1:{port}/v1/certs",
+        f"http://127.0.0.1:{port}/v1/sign",
         {"payload": {
             "domain": domain,
             "until": UNTIL,
@@ -431,7 +449,7 @@ def _expect_error(port: int, domain: str, error: str) -> None:
 
 def _expect_refresh_refused(port: int, cert: dict) -> None:
     status, body = post_json(
-        f"http://127.0.0.1:{port}/v1/certs/refresh",
+        f"http://127.0.0.1:{port}/v1/refresh",
         _phone(cert, {"cert": cert}),
         timeout=50,
     )
@@ -443,7 +461,7 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
 
 def _expect_revoke_refused(port: int, cert: dict) -> None:
     status, body = post_json(
-        f"http://127.0.0.1:{port}/v1/certs/revoke",
+        f"http://127.0.0.1:{port}/v1/revoke",
         _phone(cert, {"cert": cert}),
         timeout=50,
     )

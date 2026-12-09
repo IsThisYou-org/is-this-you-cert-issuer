@@ -35,7 +35,11 @@ LIFETIME_CEILING = 366 * 86400
 # holder can still refresh. Revoke deletes the key immediately.
 DEFAULT_REFRESH_GRACE = 30 * 86400
 
+# Public holder API: refresh, ack, holder revoke, health, and index.
 HTTP_PORT = 8080
+# Operator API: sign and operator revoke. Hard-coded. Not a config key.
+# The TLS shedder and the host firewall must not publish this port.
+PROTECTED_HTTP_PORT = 8081
 DNS_PORT = 53
 MAX_BODY_BYTES = 8192
 

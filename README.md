@@ -2,7 +2,7 @@
 
 A client sends a small JSON document.
 
-The app generates the key. The issuer receives only the public half, assigns the cert fields, and returns that cert with no signature. The app signs it. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
+The issuer generates a fresh ES384 key, signs the cert, and drops the private key. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
 
 When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `refresh_grace` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
 
@@ -10,11 +10,19 @@ The Key FQDN is `<4x8 key id>` + [`.` + `server_id`] + `.` + `issuer`. Leave out
 
 ## API
 
-`POST /v1/certs`
+Two listeners. Both are plain HTTP.
+
+The public port is **8080**. It serves holder operations: `POST /v1/refresh`, `POST /v1/ack`, and holder `POST /v1/revoke`. `GET /health` and `GET /` are on this port too. Put a TLS shedder in front of 8080.
+
+The protected port is **8081**. It serves `POST /v1/sign` and operator `POST /v1/revoke`. `GET /health` and `GET /` answer here as well. 8081 is fixed in code, not a config key. Do not publish it. The TLS shedder and the host firewall must not expose 8081. Reach it from the operator network. A loopback mapping such as `127.0.0.1:8081:8081` stays on the host. Do not map 8081 to a public address.
+
+`POST /v1/sign` on port 8080 is not found. `POST /v1/refresh` and `POST /v1/ack` are not served on port 8081. `POST /v1/revoke` on port 8080 is a holder revoke. The same path on port 8081 is an operator revoke.
+
+### Sign
+
+`POST /v1/sign` on port 8081.
 
 `Content-Type: application/json`
-
-The container listens on port **8080**. Plain HTTP. Put a TLS shedder in front.
 
 ### Request
 
@@ -97,13 +105,16 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `trailing_dot` | `api` ends with a dot. |
 | 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
 | 400 | `permit_without_certs` | `permit` is present and `cert` is absent or empty. |
-| 400 | `not_our_cert` | The cert presented for refresh was not signed by this server, or the signature does not match the published key. |
-| 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
+| 400 | `not_our_cert` | The cert presented for refresh or holder revoke was not signed by this server, or the signature does not match the published key. An operator `pubkey` that is not a 4×8 id for this server is the same error. |
+| 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain, or an operator revoke names a pubkey that is neither pending nor published. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
+| 400 | `expiry_required` | Operator revoke while `rename_at` is still stored, and `expiry` was omitted. |
+| 400 | `expiry_mismatch` | Operator revoke while `rename_at` is still stored, and `expiry` is not that value. |
 | 400 | `user_key_not_signed` | The user's single-use key has no validated TXT under the Signed Object's `issuer`. |
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, `payload.color` not `#RRGGBB`, or `payload.until` is not a whole number. |
+| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, `payload.color` not `#RRGGBB`, `payload.until` or operator `expiry` not a whole number. |
+| 404 | `not_found` | `POST /v1/sign` on the public port, or `POST /v1/refresh` or `POST /v1/ack` on the protected port. |
 | 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
 | 503 | `lookup_unavailable` | The DNSSEC lookup did not complete. The domain was not rejected. |
@@ -114,9 +125,9 @@ The HTTP body is the cert, including `sig`. The issuer made that signature with 
 
 ### Ack
 
-`POST /v1/certs/ack`
+`POST /v1/ack` on the public port.
 
-The app posts a Signed Object. Refresh and revoke use the same object. The phone generates it. The signature is ES384. The fields are:
+The app posts a Signed Object. Refresh and holder revoke use the same object. The phone generates it. The signature is ES384. The fields are:
 
 | Field | Required | What it is |
 | --- | --- | --- |
@@ -141,9 +152,9 @@ Until the new cert is acked, the old key stays where it is: the live name before
 
 ### Refresh
 
-`POST /v1/certs/refresh`
+`POST /v1/refresh` on the public port.
 
-The app refreshes by posting straight to the `api` endpoint named in the cert it holds. Build the URL from that `api` (no dot is a label under `issuer`, a dot is a full host, and `https://` is implied) and add the path `/v1/certs/refresh`. For the default `api` label that is `https://api.example.com/v1/certs/refresh`.
+The app refreshes by posting straight to the `api` endpoint named in the cert it holds. Build the URL from that `api` (no dot is a label under `issuer`, a dot is a full host, and `https://` is implied) and add the path `/v1/refresh`. For the default `api` label that is `https://api.example.com/v1/refresh`.
 
 Clients must not follow an HTTP redirect. A redirect is a failed refresh. This service never answers a refresh with a redirect.
 
@@ -168,29 +179,52 @@ It then issues a new cert: a new single-use `pubkey`, the payload copied unchang
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Looking up the name in the cert after `expiry` returns NXDOMAIN. The `exp-` name exists only so the holder can refresh.
 
-If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/certs/refresh` for at least `max_lifetime` plus `refresh_grace` seconds. Certs already issued still name the old endpoint until the grace period ends or they are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
+If the issuer changes the `api` it writes into certs, it must keep every previous `api` endpoint serving `POST /v1/refresh` for at least `max_lifetime` plus `refresh_grace` seconds. Certs already issued still name the old endpoint until the grace period ends or they are refreshed. A refreshed cert names the current endpoint, so the next refresh goes there.
 
 `src/cert_issuer/client.py` is the reference POST. It does not follow redirects.
 
 ## Revocation
 
-Revocation deletes the key TXT immediately. The issuer may revoke at any time, and a holder can ask as well. The delete removes whichever name is published: the Key FQDN before `expiry`, or the `exp-` name during the grace period. One update deletes both, so a revoke at the moment of the rename still clears the key. A revoked cert cannot be refreshed.
+Revocation deletes the key TXT immediately. There are two ways to ask, both `POST /v1/revoke`, distinguished by port. The delete removes whichever name is published: the Key FQDN before `expiry`, or the `exp-` name during the grace period. One update deletes both, so a revoke at the moment of the rename still clears the key. A pending cert that was never published is dropped and is not published. A revoked cert cannot be refreshed.
 
-The ordinary expiry path is different. At `expiry` the live name is deleted and the `exp-` name is added. That name stays until `expiry` plus `refresh_grace`.
+The ordinary expiry path is different. At `expiry` the live name is deleted and the `exp-` name is added. That name stays until `expiry` plus `refresh_grace`. The de-spooler removes `rename_at` from the job when it makes that move.
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Whoever deletes a name, a verifier can still see the old TXT until it has expired from cache. The key TXT TTL is the maximum delay after an immediate delete: 60 seconds when the final lifetime, `expiry` minus `start`, is under 86400 seconds, and 300 seconds otherwise. A cert of a day or longer therefore takes at most 5 minutes to be seen as revoked. A short-lived cert takes at most 60 seconds. After the name is gone, a negative answer is cached for the SOA TTL, which is also 300 seconds.
 
-### Asking for a delete
+### Holder revoke
 
-`POST /v1/certs/revoke` on the `api` host named in the cert. Send it there directly. A redirect is a failed revoke. This service does not answer with one.
+`POST /v1/revoke` on port 8080, on the `api` host named in the cert. Send it there directly. A redirect is a failed revoke. This service does not answer with one.
 
-The body is the same Signed Object as ack. `payload` holds only `cert`. There is no `key` and no `lifetime`.
+The body is the same Signed Object as ack, signed with the holder's key. `payload` holds only `cert`, the full cert. There is no `key` and no `lifetime`.
 
 ```json
 {"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
 ```
 
-There is no `reqid`. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. If the name for this moment is already gone, the error is `cert_key_invalid`.
+There is no request id. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. A pending unpublished cert is removed after the same signature check. If the name for this moment is already gone, and the cert is not pending, the error is `cert_key_invalid`.
+
+The same JSON on port 8081 is not a holder revoke. Port 8080 does not run an operator revoke: a body that is only `pubkey` and `expiry` fails the Signed Object check and the key stays.
+
+### Operator revoke
+
+`POST /v1/revoke` on port 8081. The operator does not send the cert and does not sign with the holder's key. The domain is not sent and is not stored or checked.
+
+| Field | Required | What it is |
+| --- | --- | --- |
+| `pubkey` | yes | The cert `pubkey`, `<4x8>[.server_id]`. |
+| `expiry` | while `rename_at` is stored | The cert expiry, Unix seconds. It only checks that this is the intended key. |
+
+While the job still has `rename_at`, which is the cert expiry, `expiry` is required and must equal that value. If it is missing the answer is HTTP 400 `expiry_required`. If it differs, the answer is HTTP 400 `expiry_mismatch`. The key is not revoked. A pending unpublished cert still has `rename_at` in its job, because the de-spooler never sees that file, so the same check applies.
+
+After the de-spooler has removed `rename_at`, `expiry` may be present or absent and is not compared. `pubkey` is enough. A value that is present must still be a whole number of Unix seconds.
+
+On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`. The published name is deleted immediately, the same way as a holder revoke. A matching pending cert that was never published is dropped as well. A pubkey this server did not issue is `not_our_cert`. A pubkey that is not pending and not published is `cert_key_invalid`.
+
+```json
+{"pubkey":"<4x8>.iss1","expiry":1700086400}
+```
+
+After `rename_at` has been removed, `{"pubkey":"<4x8>.iss1"}` is enough.
 
 ## Signed bytes
 
@@ -270,18 +304,20 @@ Each server owns its own sub-domain, so many servers can sit behind nginx.
 ```
 ./dkmk
 docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
-  -p 8080:8080 -p 53:53/udp -p 53:53/tcp \
+  -p 8080:8080 -p 127.0.0.1:8081:8081 -p 53:53/udp -p 53:53/tcp \
   -v ity-data:/opt/data \
   -e SYSLOG_STDOUT=Y \
   is-this-you-cert-issuer
 ```
+
+8080 is the public port. The `127.0.0.1:8081:8081` mapping stays on this host so an operator can sign and revoke. Do not publish 8081. The TLS shedder and the host firewall must not expose it.
 
 Put `issuer` and `server_id` in `/opt/data/etc/config.yaml` on that volume. `etc/config.yaml.example` lists every key.
 
 `./dkmk` writes `build.txt` (`date +%Y%m%d.%H%M`) and builds the image. `build.txt` is not committed.
 
 ```
-curl -s -X POST http://127.0.0.1:8080/v1/certs \
+curl -s -X POST http://127.0.0.1:8081/v1/sign \
   -H 'content-type: application/json' \
   -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
 ```
@@ -324,7 +360,8 @@ If neither is set, logs go to `/opt/data/log/messages`.
 
 These are fixed in code:
 
-* HTTP port 8080
+* Public HTTP port 8080
+* Protected HTTP port 8081. Not a config key. Do not publish it.
 * DNS port 53
 * Issuer signature `ES384`, P-384, SHA-384
 * Signature algorithm ES384 (P-384, SHA-384, algorithm 14)
@@ -332,7 +369,7 @@ These are fixed in code:
 * Ack window 3600 seconds from issue. Pending files live in `/opt/data/pending`.
 * Body limit 8192 bytes
 * JSON DoH timeout 10 seconds
-* Refresh path `/v1/certs/refresh`, and no HTTP redirect on that path
+* Refresh path `/v1/refresh`, and no HTTP redirect on that path
 
 Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`.
 
@@ -346,7 +383,7 @@ Alpine 3.24. Read-only root. `/run` and `/tmp` are `/dev/shm`. Data is `/opt/dat
 | --- | --- |
 | Knot | Authoritative for the server zone. Unsigned. |
 | de-spooler | Reads spool jobs. Updates Knot. At `expiry`, moves the TXT to the `exp-` name. Deletes that name after `refresh_grace`, or immediately on revoke. |
-| gunicorn | The HTTP API. |
+| gunicorn | The HTTP API. Public port 8080 and protected port 8081. |
 
 Knot accepts updates only from `127.0.0.1` and only with a TSIG key.
 
@@ -369,7 +406,7 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 `document.rrsets[]` has `name`, `type`, `ttl`, and `wire` (base64 of the rdata).
 
-dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `refresh_grace`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. Revoke sets `expires_at` to 0.
+dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `refresh_grace`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. That update removes `rename_at`. Revoke sets `expires_at` to 0.
 
 SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30.
 
