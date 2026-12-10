@@ -3,8 +3,8 @@
 Values come from ``/opt/data/etc/config.yaml``. A missing file is an
 empty mapping. Every key has a built-in default except ``issuer``,
 which names the zone and has no safe stand-in. A missing ``issuer``
-is a start-up error. Ports, the signature algorithm, and the TXT TTL
-are fixed in code.
+is a start-up error. Ports and the TXT TTL are fixed in code.
+``alg`` selects ES256 or ES384. The built-in default is ES256.
 
 ``SYSLOG_SERVER`` and ``SYSLOG_STDOUT`` stay in the environment. The
 syslog start script reads them before Python runs.
@@ -21,6 +21,7 @@ from pathlib import Path
 
 import yaml
 
+from cert_issuer.record import ALGORITHMS, DEFAULT_ALG
 from cert_issuer.transfer import NotifyTarget, parse_allow_transfer, parse_notify
 
 # Seconds. A requested lifetime must fall inside min..max.
@@ -76,6 +77,7 @@ _CONFIG_KEYS = frozenset({
     "notify",
     "allow_transfer",
     "doh_api",
+    "alg",
 })
 
 
@@ -101,6 +103,7 @@ class Settings:
     allow_transfer: tuple[str, ...] = ()
     doh_api: str = DEFAULT_DOH_API
     refresh_grace: int = DEFAULT_REFRESH_GRACE
+    alg: str = DEFAULT_ALG
 
     @property
     def api(self) -> str:
@@ -159,7 +162,22 @@ class Settings:
             allow_transfer=_address_list(raw, "allow_transfer", parse_allow_transfer),
             doh_api=_doh_api(_text(raw, "doh_api", DEFAULT_DOH_API)),
             refresh_grace=grace,
+            alg=_alg(raw),
         )
+
+
+def _alg(raw: dict) -> str:
+    """Signing algorithm. The same strings a pubkey TXT uses."""
+
+    if "alg" not in raw or raw["alg"] is None:
+        return DEFAULT_ALG
+    value = raw["alg"]
+    if not isinstance(value, str):
+        raise ConfigError("alg must be a string")
+    text = value.strip()
+    if text not in ALGORITHMS:
+        raise ConfigError("alg must be " + " or ".join(sorted(ALGORITHMS)))
+    return text
 
 
 def _doh_api(value: str) -> str:

@@ -1,7 +1,8 @@
 """Build one cert, sign it, and encode the DNS spool job.
 
-The issuer generates a fresh ES384 key for the cert, signs with it, and
-drops the private key in the same function. The private key is not
+The issuer generates a fresh key for the cert, signs with it, and
+drops the private key in the same function. The curve is the configured
+``alg``: ES256 unless that setting is ES384. The private key is not
 stored, logged, or returned. The public-key TXT waits on the pending
 list until ``POST /v1/ack``.
 
@@ -53,7 +54,7 @@ from cert_issuer.jcs import canonicalize
 from cert_issuer.names import decode, fnv1a32, generate, verify
 from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.rdap import registration_time
-from cert_issuer.record import ALGORITHMS, ISSUER_ALG, Algorithm, key_ttl, public_key_txt
+from cert_issuer.record import ALGORITHMS, Algorithm, algorithm_of, key_ttl, public_key_txt
 from cert_issuer.spool import decode_job, encode_job, jobs_for_owner, pending, queue_delete, submit
 from cert_issuer.zone import absolute_text, parent_text, soa_text
 
@@ -551,7 +552,7 @@ def _clock(now: int | None) -> int:
 def _cert_signed_by(cert: dict, public_key) -> bool:
     if not isinstance(cert.get("sig"), str) or not isinstance(public_key, ec.EllipticCurvePublicKey):
         return False
-    alg = next((item for item in ALGORITHMS.values() if item.curve.name == public_key.curve.name), None)
+    alg = algorithm_of(public_key)
     if alg is None:
         return False
     signed = dict(cert)
@@ -597,10 +598,14 @@ def _sign_new(
     start: int,
     replaces: str | None = None,
 ) -> tuple[dict, bytes]:
-    """Sign one cert with a fresh ES384 key, then drop that private key."""
+    """Sign one cert with a fresh key, then drop that private key.
+
+    The curve is ``settings.alg``.
+    """
 
     expiry = _expiry(start, lifetime, until)
-    private_key = ec.generate_private_key(ISSUER_ALG.curve)
+    alg = ALGORITHMS[settings.alg]
+    private_key = ec.generate_private_key(alg.curve)
     try:
         key_label = generate(settings.zone, start)
         pubkey = key_label if settings.server_id == "" else f"{key_label}.{settings.server_id}"
@@ -613,8 +618,8 @@ def _sign_new(
             "expiry": expiry,
             "payload": payload,
         }
-        signature = _sign(private_key, canonicalize(signed))
-        rdata = public_key_txt(private_key.public_key())
+        signature = _sign(private_key, canonicalize(signed), alg)
+        rdata = public_key_txt(private_key.public_key(), alg)
     finally:
         # The only reference this function holds. Nothing persisted it.
         del private_key
@@ -623,10 +628,10 @@ def _sign_new(
     return signed, job
 
 
-def _sign(private_key, data: bytes) -> str:
-    der_sig = private_key.sign(data, ec.ECDSA(ISSUER_ALG.hash()))
+def _sign(private_key, data: bytes, alg: Algorithm) -> str:
+    der_sig = private_key.sign(data, ec.ECDSA(alg.hash()))
     part_r, part_s = decode_dss_signature(der_sig)
-    raw = part_r.to_bytes(ISSUER_ALG.size, "big") + part_s.to_bytes(ISSUER_ALG.size, "big")
+    raw = part_r.to_bytes(alg.size, "big") + part_s.to_bytes(alg.size, "big")
     return base64.b64encode(raw).decode("ascii")
 
 

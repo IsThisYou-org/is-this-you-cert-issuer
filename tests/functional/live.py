@@ -2,6 +2,7 @@
 """Run the container, sign a cert, check the TXT, then watch the grace end.
 
 The signature check uses the SPKI from Knot, not a key the issuer kept.
+The container config omits ``alg``, so the cert is ES256.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ import dns.query
 import dns.rcode
 import dns.rdatatype
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
@@ -34,6 +34,9 @@ from cert_issuer.client import post_json  # noqa: E402
 from cert_issuer.issue import api_url, full_key_name  # noqa: E402
 from cert_issuer.jcs import canonicalize  # noqa: E402
 from cert_issuer.names import generate, verify  # noqa: E402
+from cert_issuer.record import ALGORITHMS  # noqa: E402
+
+_ALG = ALGORITHMS["ES256"]
 
 IMAGE = os.environ.get("IMAGE", "is-this-you-cert-issuer:ci")
 NAME = os.environ.get("CONTAINER", "ity-cert-issuer-ci")
@@ -314,29 +317,29 @@ def _check_dig(port: int, owner: str) -> None:
          str(port), owner, "TXT"],
         text=True,
     )
-    if "ES384" not in text:
-        raise SystemExit(f"dig did not show ES384:\n{text}")
+    if _ALG.name not in text:
+        raise SystemExit(f"dig did not show {_ALG.name}:\n{text}")
     print(text)
 
 
 def _verify(cert: dict, strings: list[str]) -> None:
-    if strings[0] != "ES384":
+    if strings[0] != _ALG.name:
         raise SystemExit(f"TXT algorithm is {strings[0]!r}")
     if len(strings) != 2:
         raise SystemExit(f"TXT should be two strings, got {strings!r}")
     public_key = load_der_public_key(base64.b64decode(strings[1], validate=True))
-    if public_key.curve.name != "secp384r1":
+    if public_key.curve.name != _ALG.curve.name:
         raise SystemExit(f"published key is {public_key.curve.name}")
     signed = dict(cert)
     signature = base64.b64decode(signed.pop("sig"), validate=True)
-    if len(signature) != 96:
-        raise SystemExit(f"sig decoded to {len(signature)} bytes, want 96")
+    if len(signature) != _ALG.size * 2:
+        raise SystemExit(f"sig decoded to {len(signature)} bytes, want {_ALG.size * 2}")
     der = encode_dss_signature(
-        int.from_bytes(signature[:48], "big"),
-        int.from_bytes(signature[48:], "big"),
+        int.from_bytes(signature[:_ALG.size], "big"),
+        int.from_bytes(signature[_ALG.size:], "big"),
     )
     try:
-        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
+        public_key.verify(der, canonicalize(signed), ec.ECDSA(_ALG.hash()))
     except InvalidSignature as exc:
         raise SystemExit("signature did not verify against the TXT key") from exc
 

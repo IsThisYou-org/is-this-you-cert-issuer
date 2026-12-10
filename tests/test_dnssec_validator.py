@@ -1,6 +1,8 @@
-"""One validation algorithm, two trust inputs.
+"""DNSSEC walks for ICANN and Handshake anchors.
 
 The signed material is generated here. Nothing is copied from a live zone.
+Keys use algorithm 13 (ECDSAP256SHA256) unless a test asks for algorithm
+14 (ECDSAP384SHA384). One chain uses both.
 """
 
 import time
@@ -28,8 +30,14 @@ from dnssec_validator import (
 
 
 def generate_key(flags: int, algorithm: int = 13):
-    private = ec.generate_private_key(ec.SECP256R1())
-    dnskey = dns.dnssec.make_dnskey(private.public_key(), dns.dnssec.ECDSAP256SHA256, flags=flags)
+    if algorithm == 13:
+        curve, dns_alg = ec.SECP256R1(), dns.dnssec.ECDSAP256SHA256
+    elif algorithm == 14:
+        curve, dns_alg = ec.SECP384R1(), dns.dnssec.ECDSAP384SHA384
+    else:
+        raise AssertionError(algorithm)
+    private = ec.generate_private_key(curve)
+    dnskey = dns.dnssec.make_dnskey(private.public_key(), dns_alg, flags=flags)
     return private, dnskey
 
 
@@ -86,18 +94,23 @@ class Api:
         return self.table.get(key, LookupResponse(status=2))
 
 
-def _chain(now, *, mode, fault):
-    """Return ``(api, anchors, apex)`` for ``mode`` and ``fault``."""
+def _chain(now, *, mode, fault, algorithm=13, root_algorithm=None):
+    """Return ``(api, anchors, apex)`` for ``mode`` and ``fault``.
 
+    ``algorithm`` is the TLD and child DNSKEY algorithm. ``root_algorithm``
+    defaults to the same value.
+    """
+
+    root_alg = algorithm if root_algorithm is None else root_algorithm
     root = dns.name.root
     tld = dns.name.from_text("hnstld.")
     apex = dns.name.from_text("example.hnstld.")
     inception, expiration = now - 120, now + 10 * 86400
-    root_ksk_priv, root_ksk = generate_key(257)
-    root_zsk_priv, root_zsk = generate_key(256)
-    tld_ksk_priv, tld_ksk = generate_key(257)
-    tld_zsk_priv, tld_zsk = generate_key(256)
-    child_ksk_priv, child_ksk = generate_key(257)
+    root_ksk_priv, root_ksk = generate_key(257, root_alg)
+    root_zsk_priv, root_zsk = generate_key(256, root_alg)
+    tld_ksk_priv, tld_ksk = generate_key(257, algorithm)
+    tld_zsk_priv, tld_zsk = generate_key(256, algorithm)
+    child_ksk_priv, child_ksk = generate_key(257, algorithm)
 
     def signed(rrset, private, dnskey, signer, window=None):
         start, end = window or (inception, expiration)
@@ -115,11 +128,11 @@ def _chain(now, *, mode, fault):
     child_ns = dns.rrset.from_text(apex, 300, "IN", "NS", "ns1.outside.example.")
 
     if fault == "mismatch":
-        _priv, other = generate_key(257)
+        _priv, other = generate_key(257, algorithm)
         tld_dnskey = dns.rrset.from_rdata(tld, 300, other, tld_zsk)
-        tld_ksk_priv, tld_ksk = generate_key(257)
+        tld_ksk_priv, tld_ksk = generate_key(257, algorithm)
     if fault == "bad-signature":
-        _priv, other = generate_key(256)
+        _priv, other = generate_key(256, algorithm)
         child_signed = signed(child_ds, _priv, other, tld)
     elif fault == "expired":
         child_signed = signed(child_ds, tld_zsk_priv, tld_zsk, tld, (now - 86400, now - 60))
@@ -167,6 +180,22 @@ def _chain(now, *, mode, fault):
 
 def _settings(now, anchors):
     return WalkSettings(trust_anchors=anchors, clock=lambda: now)
+
+
+@pytest.mark.parametrize("mode", ["icann", "handshake"])
+def test_algorithm_14_chain(mode):
+    now = time.time()
+    api, anchors, apex = _chain(now, mode=mode, fault=None, algorithm=14)
+    delegation = authenticate_parent(api, _settings(now, anchors), apex)
+    assert int(delegation.ds_rrset[0].algorithm) == 14
+
+
+def test_algorithm_14_child_under_an_algorithm_13_root():
+    now = time.time()
+    api, anchors, apex = _chain(now, mode="icann", fault=None, algorithm=14, root_algorithm=13)
+    delegation = authenticate_parent(api, _settings(now, anchors), apex)
+    assert int(anchors[0].algorithm) == 13
+    assert int(delegation.ds_rrset[0].algorithm) == 14
 
 
 @pytest.mark.parametrize("mode", ["icann", "handshake"])
