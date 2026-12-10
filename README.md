@@ -2,7 +2,7 @@
 
 A client sends a small JSON document.
 
-The issuer generates a fresh ES384 key, signs the cert, and drops the private key. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
+The issuer generates a fresh key, signs the cert, and drops the private key. The key is ES256 unless `alg` is ES384. The public key is not published until the app acks. Anyone can then check the signature. The issuer does not do DNSSEC. Knot serves the zone unsigned. A signing proxy in front signs the answers.
 
 When the cert expires, one DNS update deletes the key at the cert's name and publishes the same TXT at `exp-` plus that name, for `refresh_grace` (30 days unless configured otherwise). A verifier that looks up the name in the cert gets NXDOMAIN. Refresh during the grace period uses the `exp-` name. Revocation deletes whichever name is published, immediately. A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid.
 
@@ -85,7 +85,7 @@ HTTP 201. JSON object.
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until` when that is set. |
 | `payload` | Your payload, unchanged. `domain` is present when the request was a cert. |
-| `sig` | The issuer's ES384 signature over the other fields. See below. |
+| `sig` | The issuer's signature over the other fields. ES256, or ES384 when `alg` is ES384. See below. |
 
 The issuer generated the key, signed this cert, and dropped the private key. It is not in the response. The TXT is not published until ack.
 
@@ -121,13 +121,13 @@ JSON: `{"error": "...", "message": "..."}`
 
 `GET /health` is 200 when Knot answers SOA for this server's zone.
 
-The HTTP body is the cert, including `sig`. The issuer made that signature with a fresh ES384 key and then dropped the private key. The phone never sends or holds the cert key. The TXT is not in DNS yet.
+The HTTP body is the cert, including `sig`. The issuer made that signature with a fresh key and then dropped the private key. The phone never sends or holds the cert key. The TXT is not in DNS yet.
 
 ### Ack
 
 `POST /v1/ack` on the public port.
 
-The app posts a Signed Object. Refresh and holder revoke use the same object. The phone generates it. The signature is ES384. The fields are:
+The app posts a Signed Object. Refresh and holder revoke use the same object. The phone generates it. The signature is ES256 or ES384, the algorithm named on that key's TXT. The fields are:
 
 | Field | Required | What it is |
 | --- | --- | --- |
@@ -170,7 +170,7 @@ The user's key is a TXT at `pubkey` + `.` + `issuer`. The same walk validates th
 
 The issuer checks, and keeps no record of the cert:
 
-1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the ES384 key. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `refresh_grace`. The TXT must validate under DNSSEC.
+1. The old cert's `issuer` is this server, the `pubkey` is a 4×8 id for this server's zone at `start`, and the signature matches the published key. That key is ES256 or ES384. Before `expiry` that TXT is at the Key FQDN. At and after `expiry` it is at the `exp-` name, and only until `expiry` plus `refresh_grace`. The TXT must validate under DNSSEC.
 2. The request signature validates under `issuer`, as above. When the cert has `payload.domain`, `issuer` is that domain.
 3. When `payload.until` is set, `start` is before it. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published. A payload with no `until` has no contract end.
 4. When `payload.domain` is set, its RDAP `registration` event is read. The server comes from the IANA bootstrap file at `https://data.iana.org/rdap/dns.json`. If that date is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. If the TLD has no RDAP server, the response has no registration event, or the lookup fails or times out (5 seconds), the refresh continues and a warning is logged.
@@ -234,11 +234,11 @@ After `rename_at` has been removed, `{"pubkey":"<4x8>.iss1"}` is enough.
 
 `sig` is standard base64 (with `=` padding), not base64url.
 
-The decoded bytes are raw `r || s`. `r` is 48 bytes. `s` is 48 bytes. Both are big-endian.
+The decoded bytes are raw `r || s`. Both integers are big-endian. ES256 uses 32 bytes for each. ES384 uses 48 bytes for each.
 
-That is the JWS ES384 encoding (RFC 7518). It is not DER.
+That is the JWS encoding (RFC 7518). It is not DER.
 
-Every signature is ES384, P-384, SHA-384, algorithm 14. The issuer signs the cert. The phone signs ack, refresh, and revoke.
+The issuer signs the cert with its configured `alg`. The phone signs ack, refresh, and revoke with the algorithm on its own key. Both are ES256 or ES384. Any other algorithm is rejected.
 
 ## DNS record
 
@@ -247,14 +247,16 @@ One TXT record at the Key FQDN.
 Two character-strings:
 
 ```
-"ES384" "<base64 SubjectPublicKeyInfo DER>"
+"ES256" "<base64 SubjectPublicKeyInfo DER>"
 ```
 
-`ES384` is the JOSE name (RFC 7518), algorithm 14.
+When `alg` is ES384 the first string is `ES384`. A holder key uses whichever of those two its TXT names.
+
+`ES256` and `ES384` are the JOSE names (RFC 7518). ES256 is P-256 with SHA-256, DNSSEC algorithm 13. ES384 is P-384 with SHA-384, DNSSEC algorithm 14.
 
 The second string is standard base64 of the SubjectPublicKeyInfo DER. It is not the raw point. It is not base64url.
 
-The name comes from `ISSUER_ALG` in the `ALGORITHMS` table in `src/cert_issuer/record.py`. That table has one row, ES384.
+The name on a key this server publishes is config `alg`. The built-in default is `ES256`, the `ISSUER_ALG` row of the `ALGORITHMS` table in `src/cert_issuer/record.py`. That table has two rows, ES256 and ES384. Verification of a cert, an ack, a refresh, or a holder revoke accepts either row.
 
 The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, and 300 seconds otherwise. The `exp-` name uses that same TTL. How long a deletion takes to be seen is under Revocation.
 
@@ -328,7 +330,7 @@ Then:
 dig TXT <Key FQDN> @127.0.0.1
 ```
 
-You should see `"ES384"` and the base64 key.
+You should see `"ES256"` and the base64 key. With `alg: ES384` in the config, the first string is `"ES384"`.
 
 ## Config
 
@@ -337,6 +339,7 @@ The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key h
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `issuer` | required | Domain in the cert, and the last part of the Key FQDN. When the request omits `api`, the cert `api` is the label `api`. There is no built-in domain. |
+| `alg` | `ES256` | Algorithm for a cert key this server creates. `ES256` or `ES384`, the same strings as a pubkey TXT. One value for the whole server. Ack, refresh, and holder revoke accept either algorithm from the key's TXT. `POST /v1/sign` does not take this field. |
 | `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
 | `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |
 | `max_lifetime` | `7776000` (90 days) | Longest `lifetime`, in seconds. From `min_lifetime` to 366 days. |
@@ -363,8 +366,6 @@ These are fixed in code:
 * Public HTTP port 8080
 * Protected HTTP port 8081. Not a config key. Do not publish it.
 * DNS port 53
-* Issuer signature `ES384`, P-384, SHA-384
-* Signature algorithm ES384 (P-384, SHA-384, algorithm 14)
 * TXT TTL 60 seconds when the final lifetime is under 86400 seconds, otherwise 300. SOA TTL 300 seconds. See Revocation.
 * Ack window 3600 seconds from issue. Pending files live in `/opt/data/pending`.
 * Body limit 8192 bytes

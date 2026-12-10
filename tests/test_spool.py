@@ -38,8 +38,8 @@ def test_magic_and_compact_sorted_json(tmp_path):
     assert document["apex"] == payload["apex"]
     assert document["rrsets"][0]["type"] == "TXT"
     wire = base64.b64decode(document["rrsets"][0]["wire"][0])
-    assert wire[0] == len(b"ES384")
-    assert wire[1:1 + len(b"ES384")] == b"ES384"
+    assert wire[0] == len(b"ES256")
+    assert wire[1:1 + len(b"ES256")] == b"ES256"
 
 
 def test_submit_hides_partial_files(tmp_path):

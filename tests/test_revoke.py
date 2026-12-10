@@ -8,13 +8,13 @@ import dns.rdata
 import dns.rdatatype
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_der_public_key
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.app import create_app
 from cert_issuer.despool import run_once
 from cert_issuer.issue import IssueError, full_key_name, revoke_cert
 from cert_issuer.names import generate
-from cert_issuer.record import ISSUER_ALG, public_key_txt
+from cert_issuer.record import ALGORITHMS, public_key_txt
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
 from tests.helpers import claim, issued, proof, public_client, settings, signed_ds
@@ -26,7 +26,7 @@ def test_revoke_queues_the_expiry_delete(tmp_path):
     cfg = settings(tmp_path)
     cert, job = issued({"lifetime": 90, "payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -59,7 +59,7 @@ def test_revoke_of_a_missing_key_is_refused(tmp_path):
     cert, job = issued({"payload": claim(now=_NOW)}, cfg, now=_NOW, lookup=signed_ds)
     path = submit(cfg.spool_dir, job)
     before = path.read_bytes()
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
 
     def lookup(name, rrtype):
@@ -81,7 +81,7 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
     issued_at = 4_000_000_000 - 10_000
     cert, job = issued({"payload": claim(now=issued_at, until=4_000_000_000)}, cfg, now=issued_at, lookup=signed_ds)
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", issued_at)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -118,14 +118,12 @@ def _public_key(job, full_name):
     wire = base64.b64decode(item["wire"][0])
     rdata = dns.rdata.from_wire(dns.rdataclass.IN, dns.rdatatype.TXT, wire, 0, len(wire))
     strings = [part.decode("ascii") for part in rdata.strings]
-    assert strings[0] == ISSUER_ALG.name
+    assert strings[0] in ALGORITHMS
     return load_der_public_key(base64.b64decode(strings[1], validate=True))
 
 
 def _user_txt(public_key):
-    der = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-    encoded = base64.b64encode(der).decode("ascii")
-    return dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.TXT, f'"ES384" "{encoded}"')
+    return public_key_txt(public_key)
 
 
 def _rows(rdata):

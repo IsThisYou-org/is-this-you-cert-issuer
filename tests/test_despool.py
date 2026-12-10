@@ -76,7 +76,7 @@ def test_refresh_add_deletes_the_old_key_in_the_same_update(tmp_path):
         lookup=signed_ds,
     )
     submit(cfg.spool_dir, job)
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     when = _NOW + 5
     new_cert, new_job = refresh_cert(

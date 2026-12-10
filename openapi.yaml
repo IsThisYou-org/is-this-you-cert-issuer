@@ -7,26 +7,30 @@ info:
     name: MIT
     identifier: MIT
   description: |
-    Signs a small JSON document with a fresh P-384 key and publishes
-    that key in DNS.
+    Signs a small JSON document with a fresh key and publishes
+    that key in DNS. The key is ES256 unless config `alg` is ES384.
 
     The signature field `sig` is not part of the signed object.
     The signed bytes are the other fields, canonicalised with JCS
     (RFC 8785).
 
     `sig` is standard base64 (RFC 4648 section 4, with `=` padding)
-    of the raw signature `r || s`. Each of `r` and `s` is 48 bytes,
-    big-endian. That is the JWS ES384 signature encoding (RFC 7518).
-    It is not DER. It is not base64url.
+    of the raw signature `r || s`. Each of `r` and `s` is 32 bytes
+    for ES256 and 48 bytes for ES384, big-endian. That is the JWS
+    signature encoding (RFC 7518). It is not DER. It is not base64url.
 
     The public key is published as one TXT record with two
-    character-strings. The first is the JOSE name `ES384`. The second
-    is standard base64 of the SubjectPublicKeyInfo DER:
+    character-strings. The first is the JOSE name `ES256` or `ES384`.
+    The second is standard base64 of the SubjectPublicKeyInfo DER:
 
-        "ES384" "<base64 SubjectPublicKeyInfo DER>"
+        "ES256" "<base64 SubjectPublicKeyInfo DER>"
 
-    Every signature is ES384 (P-384, SHA-384, algorithm 14). That is
-    the only row in the `ALGORITHMS` table in `src/cert_issuer/record.py`.
+    ES256 is P-256 with SHA-256, DNSSEC algorithm 13. ES384 is P-384
+    with SHA-384, DNSSEC algorithm 14. Those are the two rows in the
+    `ALGORITHMS` table in `src/cert_issuer/record.py`. A cert, ack,
+    refresh, or holder revoke accepts either. Any other algorithm
+    is rejected. Config `alg` chooses which curve this server uses
+    when it creates a cert key. The default is ES256.
 
     Verifiers MUST check `expiry` and MUST NOT treat a published key
     as proof the cert is still valid. At `expiry` one DNS update deletes
@@ -68,8 +72,9 @@ paths:
         The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
         signs. `api` is the refresh endpoint: the client's string when
         they sent one, otherwise the label `api`.
-        The issuer generates a fresh ES384 key, signs the cert, and drops
-        the private key. The response includes `sig`. The request has no `key`.
+        The issuer generates a fresh key, signs the cert, and drops
+        the private key. The key is ES256 unless config `alg` is ES384.
+        The response includes `sig`. The request has no `key` and no `alg`.
         The TXT is not published until `POST /v1/ack`.
         `payload` is required and is copied unchanged.
         `lifetime` sets `expiry` and is not copied into the cert.
@@ -691,7 +696,8 @@ components:
           type: string
           description: |
             Standard base64 of raw `r || s` over the JCS of this object
-            with `sig` removed. ES384.
+            with `sig` removed. ES256 (32 + 32 bytes) or ES384 (48 + 48 bytes),
+            matching the algorithm on the signer's key TXT.
 
     Cert:
       type: object
@@ -744,8 +750,10 @@ components:
           type: string
           pattern: "^[A-Za-z0-9+/]*={0,2}$"
           description: |
-            Standard base64 of raw `r || s` (48 bytes + 48 bytes).
-            P-384 with SHA-384. Not DER. Not base64url.
+            Standard base64 of raw `r || s`. ES256 is 32 + 32 bytes,
+            P-256 with SHA-256. ES384 is 48 + 48 bytes, P-384 with
+            SHA-384. The issuer's config `alg` chooses which one a new
+            cert uses. Not DER. Not base64url.
       additionalProperties: false
 
     Payload:
@@ -853,7 +861,10 @@ components:
               examples: [3600]
         sig:
           type: string
-          description: Standard base64 of raw `r || s`, 48 plus 48 bytes, ES384.
+          description: |
+            Standard base64 of raw `r || s`. ES256 is 32 plus 32 bytes.
+            ES384 is 48 plus 48 bytes. The algorithm is the one on the
+            holder's key TXT.
 
     RevokeRequest:
       type: object
