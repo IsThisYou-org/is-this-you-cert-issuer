@@ -9,11 +9,10 @@ import dns.rdata
 import dns.rdatatype
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
 from cert_issuer.app import create_app
 from cert_issuer.issue import IssueError, ack_cert, full_key_name
 from cert_issuer.names import generate
+from cert_issuer.record import public_key_txt
 from cert_issuer.pending import ACK_WINDOW, PendingStore
 from cert_issuer.spool import decode_job, pending, submit
 from dnssec_validator import NameDoesNotExist
@@ -136,7 +135,7 @@ def test_sweep_drops_an_expired_entry(tmp_path):
 
 def test_signed_object_window(tmp_path):
     cfg = settings(tmp_path)
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     name = generate("user.example", _NOW)
     long = proof(user, name, "signed.example", {"cert": {}}, _NOW, window=3601)
     with pytest.raises(IssueError) as caught:
@@ -204,7 +203,7 @@ def _payload():
 
 
 def _domain_key(cert=None, job=None):
-    user = ec.generate_private_key(ec.SECP384R1())
+    user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     domain = "signed.example"
     issuer_rows = None
@@ -220,7 +219,7 @@ def _domain_key(cert=None, job=None):
         if rrtype == "DS":
             return signed_ds(name, rrtype)
         if name == f"{user_name}.{domain}" and rrtype == "TXT":
-            return [["ES384", _user_spki(user)]]
+            return [[part.decode("ascii") for part in public_key_txt(user.public_key()).strings]]
         if issuer_name is not None and name == issuer_name and rrtype == "TXT":
             return [issuer_rows]
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
@@ -239,8 +238,3 @@ def _proof(user, user_name, cert, lifetime=None, now=None):
     if isinstance(cert, dict) and isinstance(cert.get("payload"), dict) and "domain" in cert["payload"]:
         domain = cert["payload"]["domain"]
     return proof(user, user_name, domain, payload, stamp)
-
-
-def _user_spki(private_key) -> str:
-    der = private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-    return base64.b64encode(der).decode("ascii")

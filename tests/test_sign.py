@@ -7,7 +7,6 @@ import dns.rdataclass
 import dns.rdata
 import dns.rdatatype
 import pytest
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
@@ -75,17 +74,18 @@ def test_round_trip_and_record(tmp_path):
     assert verify(label, "iss1.example.com", _NOW)
 
     raw = base64.b64decode(cert["sig"], validate=True)
-    assert len(raw) == 96
+    assert ISSUER_ALG.name == "ES256"
+    assert len(raw) == 64
     signed = dict(cert)
     signature = signed.pop("sig")
     assert signature == cert["sig"]
-    public_key = _public_key_from_job(job, full, cert["expiry"], "ES384")
-    assert public_key.curve.name == "secp384r1"
+    public_key = _public_key_from_job(job, full, cert["expiry"], "ES256")
+    assert public_key.curve.name == "secp256r1"
     der = encode_dss_signature(
-        int.from_bytes(raw[:48], "big"),
-        int.from_bytes(raw[48:], "big"),
+        int.from_bytes(raw[:32], "big"),
+        int.from_bytes(raw[32:], "big"),
     )
-    public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
+    public_key.verify(der, canonicalize(signed), ec.ECDSA(ISSUER_ALG.hash()))
 
 
 def test_expiry_is_the_server_default(tmp_path):
@@ -234,6 +234,7 @@ def test_server_id_is_relative_to_issuer(tmp_path):
     assert bare.cert_default_lifetime == 90 * 86400
     assert bare.non_cert_default_lifetime == 3600
     assert bare.refresh_grace == DEFAULT_REFRESH_GRACE
+    assert bare.alg == "ES256"
 
     with pytest.raises(ConfigError) as caught:
         Settings.load(_config(tmp_path, "issuer: ''\n"))
@@ -337,7 +338,7 @@ def test_refresh_lifetime_follows_the_original_payload(tmp_path):
     }
     cert, job = _issue(tmp_path, _body(lifetime=40), **wide)
     cfg = settings(tmp_path, **wide)
-    user_key = ec.generate_private_key(ec.SECP384R1())
+    user_key = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
 
@@ -415,11 +416,11 @@ def test_client_api_is_signed_unchanged(tmp_path):
         assert caught.value.error == "trailing_dot"
 
 
-def test_the_issuer_signs_es384_and_a_client_key_is_rejected(tmp_path):
+def test_the_issuer_signs_es256_by_default_and_a_client_key_is_rejected(tmp_path):
     cert, _job = _issue(tmp_path, _body())
     assert "alg" not in cert
-    assert ISSUER_ALG.name == "ES384"
-    assert len(base64.b64decode(cert["sig"])) == 96
+    assert ISSUER_ALG.name == "ES256"
+    assert len(base64.b64decode(cert["sig"])) == 64
     with pytest.raises(IssueError) as caught:
         issue_cert(_body(key="AAAA"), settings(tmp_path), now=_NOW, lookup=signed_ds)
     assert caught.value.error == "bad_request"
@@ -619,13 +620,13 @@ def test_tamper_fails(tmp_path):
         int.from_bytes(raw[width:], "big"),
     )
     try:
-        public_key.verify(der, canonicalize(signed), ec.ECDSA(hashes.SHA384()))
+        public_key.verify(der, canonicalize(signed), ec.ECDSA(ISSUER_ALG.hash()))
     except Exception:
         return
     raise AssertionError("tampered cert verified")
 
 
-def _public_key_from_job(job: bytes, pubkey: str, expiry: int, alg_name: str = "ES384"):
+def _public_key_from_job(job: bytes, pubkey: str, expiry: int, alg_name: str = "ES256"):
     decoded = decode_job(Path("job"), job)
     assert decoded.expires_at == expiry + DEFAULT_REFRESH_GRACE
     item = decoded.document["rrsets"][0]

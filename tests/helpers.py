@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cert_issuer.config import HTTP_PORT, PROTECTED_HTTP_PORT, Settings
 from cert_issuer.issue import issue_cert
 from cert_issuer.jcs import canonicalize
-from cert_issuer.record import ALGORITHMS
+from cert_issuer.record import ALGORITHMS, algorithm_of
 
 _NOW = 1_700_000_000
 
@@ -37,7 +37,7 @@ def signed_ds(name, rrtype):
     return "secure"
 
 
-def app_key(alg_name="ES384"):
+def app_key(alg_name="ES256"):
     """A key the app would generate. The issuer only sees the SPKI."""
 
     alg = ALGORITHMS[alg_name]
@@ -76,7 +76,10 @@ def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: in
         "expiry": now + window,
         "payload": payload,
     }
-    body["sig"] = sign_cert(private, ALGORITHMS["ES384"], body)["sig"]
+    alg = algorithm_of(private)
+    if alg is None:
+        raise ValueError("key algorithm is not ES256 or ES384")
+    body["sig"] = sign_cert(private, alg, body)["sig"]
     return body
 
 

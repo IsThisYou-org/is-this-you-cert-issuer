@@ -3,6 +3,7 @@
 # controls. Every other key may be left out; the built-in default is used.
 # A missing issuer, or a bad value, is logged to syslog and start-up stops.
 issuer: example.com
+# alg: ES256
 # server_id: iss1
 # min_lifetime: 60
 # max_lifetime: 7776000

@@ -1,19 +1,22 @@
 """Algorithms and the TXT record that publishes one single-use public key.
 
-``ALGORITHMS`` is the only table. Every signature is ES384 (P-384,
-SHA-384, algorithm 14). There is no other algorithm.
+``ALGORITHMS`` is the only table. A signature is ES256 (P-256, SHA-256,
+DNSSEC algorithm 13) or ES384 (P-384, SHA-384, DNSSEC algorithm 14).
+Any other algorithm is rejected. ``ISSUER_ALG`` is the built-in default
+for keys this server creates. Config ``alg`` overrides it.
 
 The TXT record is one rdata with two character-strings::
 
-    "ES384" "<base64 SubjectPublicKeyInfo DER>"
+    "ES256" "<base64 SubjectPublicKeyInfo DER>"
 
-The first string is ``ISSUER_ALG.name``. The second is standard base64
-(RFC 4648 section 4, with ``=`` padding) of the SubjectPublicKeyInfo
-DER. It is not the raw point, and it is not base64url.
+The first string is the key's algorithm name. The second is standard
+base64 (RFC 4648 section 4, with ``=`` padding) of the
+SubjectPublicKeyInfo DER. It is not the raw point, and it is not
+base64url.
 
 ``sig`` is standard base64 of raw ``r || s``. Each integer is
-``ISSUER_ALG.size`` bytes, big-endian. That is the JWS encoding for
-ES384 (RFC 7518). It is not DER.
+``Algorithm.size`` bytes, big-endian: 32 for ES256 and 48 for ES384.
+That is the JWS encoding (RFC 7518). It is not DER.
 """
 
 from __future__ import annotations
@@ -44,11 +47,13 @@ class Algorithm:
 
 # Add or drop a row here. Nothing else lists the algorithms.
 ALGORITHMS = {
+    "ES256": Algorithm("ES256", ec.SECP256R1(), hashes.SHA256, 32),
     "ES384": Algorithm("ES384", ec.SECP384R1(), hashes.SHA384, 48),
 }
 
-# The cert signature and the published key. Not a request option.
-ISSUER_ALG = ALGORITHMS["ES384"]
+# Built-in signing algorithm. Config ``alg`` overrides it. Not a sign-request field.
+DEFAULT_ALG = "ES256"
+ISSUER_ALG = ALGORITHMS[DEFAULT_ALG]
 
 # TXT TTL from the cert's final lifetime (expiry minus start). Not configurable.
 # The long value matches SOA_TTL so positive and negative caching are both 5 minutes.
@@ -65,10 +70,25 @@ def key_ttl(lifetime: int) -> int:
     return KEY_TTL_SHORT
 
 
-def public_key_txt(public_key, alg: Algorithm | None = None):
-    """TXT rdata for ``public_key``: algorithm name, then base64 SPKI."""
+def algorithm_of(key) -> Algorithm | None:
+    """The ``ALGORITHMS`` row for this key's curve, or None."""
 
-    chosen = alg or ISSUER_ALG
+    curve = getattr(key, "curve", None)
+    if curve is None:
+        return None
+    return next((item for item in ALGORITHMS.values() if item.curve.name == curve.name), None)
+
+
+def public_key_txt(public_key, alg: Algorithm | None = None):
+    """TXT rdata for ``public_key``: algorithm name, then base64 SPKI.
+
+    ``alg`` defaults to the row for the key's curve. A curve that is
+    not ES256 or ES384, or an ``alg`` for a different curve, is refused.
+    """
+
+    chosen = alg if alg is not None else algorithm_of(public_key)
+    if chosen is None or algorithm_of(public_key) != chosen:
+        raise ValueError("public key algorithm is not ES256 or ES384")
     der = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     encoded = base64.b64encode(der).decode("ascii")
     if len(chosen.name) > 255 or len(encoded) > 255:
