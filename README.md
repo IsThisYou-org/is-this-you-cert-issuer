@@ -56,23 +56,24 @@ Fields inside `payload`:
 | `domain` | when `cert` is a non-empty list | Domain the cert is issued to. ASCII punycode. See above. Optional when `cert` is absent or empty. When it is present it is checked the same way. |
 | `until` | when `cert` is a non-empty list | Contract end, Unix seconds. Must be after `start`. Optional when `cert` is absent or empty. |
 | `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
-| `permit` | no | Domains the cert may be submitted to, a JSON list of strings. Only on a request whose `cert` list is non-empty. Otherwise HTTP 400 `permit_without_certs`. Absent means issuer-only. `["*"]` means anywhere. Use `*` for age and ID. |
+| `permit` | no | Hosts a challenge may name in `payload.reply`, a JSON list of strings. Only when `cert` is a non-empty list. Otherwise HTTP 400 `permit_without_certs`. Absent means issuer-only. Each entry is a domain name, or `*.` followed by a domain name. |
+| `show_on` | no | Hosts that may show the cert, the same kind of list. Only when `cert` is a non-empty list. Otherwise HTTP 400 `show_on_without_certs`. Absent means any site. |
 | `color` | no | Display only. When present it must be `#RRGGBB`. Anything else is HTTP 400. The value is copied unchanged. |
 | `label` | no | Display only. Copied unchanged. |
 
-`cert` and `permit` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
+`cert`, `permit`, and `show_on` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. An entry that is not a domain name, and not `*.` followed by a domain name, is HTTP 400. The message names the field and the entry, and says what is wrong with it. A trailing dot is rejected and is not treated as a relative or absolute marker. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
 
 ```json
-{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
+{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"],"color":"#336699","label":"Age"}}
 ```
 
-In this age example, `permit` `["*"]` lets any site that asks for the age cert set `payload.reply` on its challenge, so the attestation goes straight to that host instead of to the issuer's `api`.
+In this age example, `show_on` is absent, so any site may show the cert. `permit` names the hosts a challenge may put in `payload.reply`.
 
-The cert's own `api` is always allowed. `permit` only adds hosts a challenge may name in `payload.reply`.
+`shop.example` matches only that host. `*.shop.example` matches any name one or more labels below it, on a label boundary, such as `www.shop.example` and `abc.xyz.shop.example`. It does not match `shop.example` itself, and it does not match `someshop.example`. That is DNS wildcard matching (RFC 4592), not a single-label TLS wildcard. The match uses the host name only. A port is ignored, so `www.shop.example:443` matches `*.shop.example`. A trailing dot is not removed, so `shop.example.` does not match `shop.example`.
 
-An issuer at `ebay-keys.com` with `permit` `["ebay.com"]` lets attestations go to `ebay.com`.
+The cert's own `api` is always allowed. `permit` adds hosts beyond that.
 
-`permit` entries match the `payload.reply` host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
+An issuer at `ebay-keys.com` with `permit` `["ebay.com", "*.ebay.com"]` lets attestations go to `ebay.com` and to names below it, such as `www.ebay.com`. `api.ebay.com` matches `*.ebay.com`. `someebay.com` does not.
 
 ### Response
 
@@ -104,8 +105,9 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `dnssec_bogus` | A DNSSEC signature on the chain did not validate. |
 | 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
 | 400 | `bad_action` | `payload.action` is missing, or it is not the action for that path: `ack` on `POST /v1/ack`, `refresh` on `POST /v1/refresh`, `revoke` on holder `POST /v1/revoke`. |
-| 400 | `not_a_list` | `payload.cert` or `payload.permit` is present and is not a list of strings. |
+| 400 | `not_a_list` | `payload.cert`, `payload.permit`, or `payload.show_on` is present and is not a list of strings. |
 | 400 | `permit_without_certs` | `permit` is present and `cert` is absent or empty. |
+| 400 | `show_on_without_certs` | `show_on` is present and `cert` is absent or empty. |
 | 400 | `not_our_cert` | The cert presented for refresh or holder revoke was not signed by this server, or the signature does not match the published key. An operator `pubkey` that is not a 4×8 id for this server is the same error. |
 | 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain, or an operator revoke names a pubkey that is neither pending nor published. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
 | 400 | `expiry_required` | Operator revoke while `rename_at` is still stored, and `expiry` was omitted. |
@@ -114,7 +116,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | The body is empty, is not JSON, or is not a JSON object. An unknown field, including `api` on sign. `payload.req`. `payload.color` not `#RRGGBB`. `payload.until` or operator `expiry` not a whole number. The `Content-Type` header must be `application/json`. |
+| 400 | `bad_request` | The body is empty, is not JSON, or is not a JSON object. An unknown field, including `api` on sign. `payload.req`. `payload.color` not `#RRGGBB`. A `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name. `payload.until` or operator `expiry` not a whole number. The `Content-Type` header must be `application/json`. |
 | 404 | `not_found` | `POST /v1/sign` on the public port, or `POST /v1/refresh` or `POST /v1/ack` on the protected port. |
 | 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
@@ -322,7 +324,7 @@ Put `issuer` and `server_id` in `/opt/data/etc/config.yaml` on that volume. `etc
 ```
 curl -s -X POST http://127.0.0.1:8081/v1/sign \
   -H 'content-type: application/json' \
-  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"]}}'
+  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"]}}'
 ```
 
 Then:

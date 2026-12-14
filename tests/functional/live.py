@@ -201,7 +201,7 @@ def _post(port: int, dns_port: int, domain: str):
             "domain": domain,
             "until": UNTIL,
             "cert": ["age_18-20"],
-            "permit": ["*"],
+            "permit": ["example.com", "*.example.com"],
         },
     }
     status, body = _issuer_post(f"http://127.0.0.1:{port}/v1/sign", payload, 140)
@@ -231,7 +231,7 @@ def _expect_client_api_rejected(port: int) -> None:
                 "domain": DOMAIN,
                 "until": UNTIL,
                 "cert": ["age_18-20"],
-                "permit": ["*"],
+                "permit": ["example.com", "*.example.com"],
             },
         },
         40,
@@ -283,7 +283,8 @@ def _check_cert_shape(cert: dict, domain: str) -> None:
         raise SystemExit("payload was not copied")
     if payload.get("domain") != domain or payload.get("until") != UNTIL:
         raise SystemExit(f"domain and until were not copied: {payload}")
-    if payload.get("cert") != ["age_18-20"] or payload.get("permit") != ["*"] or "req" in payload:
+    if payload.get("cert") != ["age_18-20"] or payload.get("permit") != ["example.com", "*.example.com"
+                                                                         ] or "req" in payload:
         raise SystemExit(f"payload was not copied: {payload}")
     full = full_key_name(cert["pubkey"], cert["issuer"])
     label, dot, rest = cert["pubkey"].partition(".")
@@ -474,12 +475,14 @@ def _expect_bad_domain(port: int) -> None:
 def _expect_error(port: int, domain: str, error: str) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/sign",
-        {"payload": {
-            "domain": domain,
-            "until": UNTIL,
-            "cert": ["age_18-20"],
-            "permit": ["*"]
-        }},
+        {
+            "payload": {
+                "domain": domain,
+                "until": UNTIL,
+                "cert": ["age_18-20"],
+                "permit": ["example.com", "*.example.com"]
+            }
+        },
         140,
     )
     if status != 400 or not isinstance(body, dict) or body.get("error") != error:

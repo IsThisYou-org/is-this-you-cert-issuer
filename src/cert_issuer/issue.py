@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from cert_issuer.config import SOA_TTL, ConfigError, Settings, _hostname
 from cert_issuer.domain import DomainError, check_domain
+from cert_issuer.hosts import HostPatternError, check_host_pattern
 from dnssec_validator import (
     ApiError,
     AuthenticatedAbsence,
@@ -74,7 +75,9 @@ _REVOKE_PAYLOAD = frozenset({"action", "cert"})
 # A phone Signed Object lives at most one hour.
 _SIGNED_WINDOW = 3600
 # When present, these payload fields are lists of strings. Not rewritten.
-_LIST_FIELDS = ("cert", "permit")
+_LIST_FIELDS = ("cert", "permit", "show_on")
+# Host patterns. A bare name or ``*.`` plus a domain name. Not rewritten.
+_HOST_FIELDS = ("permit", "show_on")
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _HTTPS = "https://"
 _REFRESH_PATH = "/v1/refresh"
@@ -740,6 +743,10 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
     if "permit" in copied and not cert:
         raise IssueError(400, "permit_without_certs",
                          "payload.permit is only allowed when payload.cert lists something")
+    if "show_on" in copied and not cert:
+        raise IssueError(400, "show_on_without_certs",
+                         "payload.show_on is only allowed when payload.cert lists something")
+    _check_host_patterns(copied)
     if cert and "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
     if "domain" in copied:
@@ -802,8 +809,24 @@ def _check_color(payload: dict) -> None:
         raise IssueError(400, "bad_request", "payload.color must be #RRGGBB")
 
 
+def _check_host_patterns(payload: dict) -> None:
+    """Refuse a ``permit`` or ``show_on`` entry that is not a host pattern.
+
+    The list is not rewritten. A trailing dot is rejected.
+    """
+
+    for name in _HOST_FIELDS:
+        if name not in payload:
+            continue
+        for entry in payload[name]:
+            try:
+                check_host_pattern(entry)
+            except HostPatternError as exc:
+                raise IssueError(400, "bad_request", f'payload.{name} entry "{entry}" {exc.detail}') from exc
+
+
 def _check_lists(payload: dict) -> None:
-    """Refuse a ``cert`` or ``permit`` that is not a list of strings.
+    """Refuse a ``cert``, ``permit``, or ``show_on`` that is not a list of strings.
 
     The value is not rewritten. A string, including one with commas,
     is not a list.

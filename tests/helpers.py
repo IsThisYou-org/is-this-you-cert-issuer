@@ -23,7 +23,7 @@ def claim(now=_NOW, **overrides) -> dict:
         "domain": "signed.example",
         "until": now + 1_000_000,
         "cert": ["age_18-20"],
-        "permit": ["*"],
+        "permit": ["signed.example"],
     }
     body.update(overrides)
     return body
