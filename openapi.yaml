@@ -117,7 +117,7 @@ paths:
                     domain: shop.example
                     until: 1893456000
                     cert: ["age_18-20"]
-                    permit: ["*"]
+                    permit: ["shop.example", "*.shop.example"]
                     color: "#336699"
                     label: Age
       responses:
@@ -271,7 +271,7 @@ paths:
                         domain: shop.example
                         until: 1893456000
                         cert: ["age_18-20"]
-                        permit: ["*"]
+                        permit: ["shop.example", "*.shop.example"]
                       sig: AAAA
                   sig: AAAA
       responses:
@@ -774,13 +774,21 @@ components:
         `until` is optional and an omitted `lifetime` is one hour.
         An age cert uses `age_<min>-<max>` or `age_<min>+`,
         for example `age_18-20` or `age_21+`.
-        `permit` lists domains it may be submitted to. It is only allowed
-        when `cert` is a non-empty list. Otherwise the error is
-        `permit_without_certs`. It must be a list of strings when present.
-        The signed payload keeps the list as sent.
+        `permit` lists hosts a challenge may name in `payload.reply`.
+        It is only allowed when `cert` is a non-empty list. Otherwise the
+        error is `permit_without_certs`. It must be a list of strings when
+        present. The signed payload keeps the list as sent.
         Absent `permit` means issuer-only.
-        `["*"]` means anywhere, used for age and ID.
-        Entries match the challenge `payload.reply` host exactly.
+        `show_on` lists hosts that may show the cert, with the same entry
+        rules. It is only allowed when `cert` is a non-empty list.
+        Otherwise the error is `show_on_without_certs`. Absent `show_on`
+        means any site.
+        Each entry is a domain name, or `*.` followed by a domain name.
+        A bare name matches only that host. `*.example.com` matches any
+        name one or more labels below `example.com`, and not `example.com`
+        itself. That is DNS wildcard matching (RFC 4592). The match uses
+        the host name only, and a port is ignored. A trailing dot is
+        rejected on an entry and is not removed when matching.
         `color` and `label` are display only and are copied as sent.
         `req` is not a cert field. A payload that carries it is rejected.
         `until` is the contract end, Unix seconds. When set it must be
@@ -814,10 +822,22 @@ components:
           items:
             type: string
           description: |
-            Domains the cert may be submitted to. Only when `cert` is a non-empty list.
+            Hosts a challenge may name in `payload.reply`. Only when `cert` is a non-empty list.
             Absent means issuer-only.
-            `*` means any host. Exact host match against a challenge's `payload.reply`.
-          examples: [["*"], ["ebay.com"]]
+            Each entry is a domain name, or `*.` followed by a domain name.
+            `ebay.com` matches only that host. `*.ebay.com` matches
+            `www.ebay.com` and `abc.xyz.ebay.com`, and not `ebay.com` or `someebay.com`.
+            A port on the reply host is ignored.
+          examples: [["ebay.com", "*.ebay.com"]]
+        show_on:
+          type: array
+          items:
+            type: string
+          description: |
+            Hosts that may show the cert. The same patterns as `permit`.
+            Only when `cert` is a non-empty list.
+            Absent means any site.
+          examples: [["shop.example", "*.shop.example"]]
         color:
           type: string
           pattern: "^#[0-9A-Fa-f]{6}$"
@@ -949,8 +969,9 @@ components:
             `dnssec_bogus` when a DNSSEC signature on the chain did not validate.
             `contract_expired` when `payload.until` is not after `start`, including a refresh after `until`.
             `bad_action` when `payload.action` is missing or is not the action for that path.
-            `not_a_list` when `payload.cert` or `payload.permit` is present and is not a list of strings.
+            `not_a_list` when `payload.cert`, `payload.permit`, or `payload.show_on` is present and is not a list of strings.
             `permit_without_certs` when `permit` is present and `cert` is absent or empty.
+            `show_on_without_certs` when `show_on` is present and `cert` is absent or empty.
             `not_our_cert` when a cert was not signed by this server, or an operator pubkey is not a 4×8 id for this server.
             `cert_key_invalid` when the cert's published key did not validate, or an operator pubkey is neither pending nor published.
             `expiry_required` when an operator revoke omits `expiry` while `rename_at` is still stored.
@@ -960,7 +981,7 @@ components:
             `not_found` when a route is requested on the wrong port (HTTP 404).
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
             `domain_reregistered` when a refresh finds an RDAP registration date later than the cert `start` (HTTP 403).
-            `bad_request` for other refusals, including a body that is not a JSON object, an unknown field such as `api` on sign, `payload.req`, and a `color` that is not `#RRGGBB`.
+            `bad_request` for other refusals, including a body that is not a JSON object, an unknown field such as `api` on sign, `payload.req`, a `color` that is not `#RRGGBB`, and a `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["missing_domain"]
         message:

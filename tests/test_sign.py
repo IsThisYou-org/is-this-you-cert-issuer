@@ -44,7 +44,7 @@ def test_round_trip_and_record(tmp_path):
             "domain": "signed.example",
             "until": _NOW + 1_000_000,
             "cert": ["age_18-20"],
-            "permit": ["*"],
+            "permit": ["shop.example", "*.shop.example"],
             "color": "#336699",
             "label": "Age",
         },
@@ -62,7 +62,7 @@ def test_round_trip_and_record(tmp_path):
     assert cert["payload"]["domain"] == "signed.example"
     assert cert["payload"]["until"] == _NOW + 1_000_000
     assert cert["payload"]["cert"] == ["age_18-20"]
-    assert cert["payload"]["permit"] == ["*"]
+    assert cert["payload"]["permit"] == ["shop.example", "*.shop.example"]
     assert cert["payload"]["color"] == "#336699"
     assert cert["payload"]["label"] == "Age"
     assert "req" not in cert["payload"]
@@ -107,7 +107,7 @@ def test_payload_is_copied_unchanged(tmp_path):
     payload = claim(
         now=_NOW,
         cert=["age_18-20"],
-        permit=["shop.example", "*"],
+        permit=["shop.example", "*.shop.example"],
         color="#0000FF",
         label="Shop",
         note={"n": 1},
@@ -135,8 +135,8 @@ def test_color_must_be_web_hex(tmp_path):
 
 
 def test_permit_requires_a_cert_list(tmp_path):
-    accepted, _job = _issue(tmp_path, {"payload": claim(now=_NOW, permit=["ebay.com", "*"])})
-    assert accepted["payload"]["permit"] == ["ebay.com", "*"]
+    accepted, _job = _issue(tmp_path, {"payload": claim(now=_NOW, permit=["ebay.com", "*.ebay.com"])})
+    assert accepted["payload"]["permit"] == ["ebay.com", "*.ebay.com"]
     assert accepted["payload"]["cert"] == ["age_18-20"]
 
     for payload in (
@@ -182,10 +182,10 @@ def test_list_field_string_is_rejected(tmp_path):
 
 
 def test_list_field_list_is_kept(tmp_path):
-    body = _body(payload=claim(now=_NOW, cert=["age_16-17"], permit=["ebay.com", "*"]))
+    body = _body(payload=claim(now=_NOW, cert=["age_16-17"], permit=["ebay.com", "*.ebay.com"]))
     cert, _job = _issue(tmp_path, body)
     assert cert["payload"]["cert"] == ["age_16-17"]
-    assert cert["payload"]["permit"] == ["ebay.com", "*"]
+    assert cert["payload"]["permit"] == ["ebay.com", "*.ebay.com"]
     assert cert["payload"] == body["payload"]
 
 
