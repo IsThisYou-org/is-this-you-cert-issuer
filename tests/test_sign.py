@@ -374,26 +374,54 @@ def test_refresh_lifetime_follows_the_original_payload(tmp_path):
     assert again["expiry"] == _NOW + 5 + 3600
 
 
-def test_client_api_is_signed_unchanged(tmp_path):
-    bare, _job = _issue(tmp_path, _body(api="api.example.com"))
-    assert bare["api"] == "api.example.com"
-    assert api_url(bare["api"], "example.com") == "https://api.example.com"
-    assert refresh_url(bare["api"], "example.com") == "https://api.example.com/v1/refresh"
-    assert "reqid" not in bare
+def test_configured_api_is_normalised_and_signed(tmp_path):
+    from cert_issuer.config import Settings
 
-    label, _job = _issue(tmp_path, _body(api="shop"))
-    assert label["api"] == "shop"
-    assert api_url(label["api"], "example.com") == "https://shop.example.com"
+    bare = Settings.load(_config(tmp_path, "issuer: example.com\n"))
+    assert bare.api == "api"
+    assert api_url(bare.api, bare.issuer) == "https://api.example.com"
+    assert refresh_url(bare.api, bare.issuer) == "https://api.example.com/v1/refresh"
 
-    explicit, _job = _issue(tmp_path, _body(api="https://refresh.example.com"))
-    assert explicit["api"] == "https://refresh.example.com"
-    assert api_url(explicit["api"], "example.com") == "https://refresh.example.com"
+    stored = {
+        "api": "api",
+        "shop": "shop",
+        "https://api": "api",
+        "https://shop": "shop",
+        "shop.example.com": "shop",
+        "https://shop.example.com": "shop",
+        "https://api.example.com": "api",
+        "refresh.other.com": "refresh.other.com",
+        "https://refresh.other.com": "refresh.other.com",
+        "a.b.example.com": "a.b.example.com",
+        "example.com": "example.com",
+    }
+    for raw, expected in stored.items():
+        loaded = Settings.load(_config(tmp_path, "issuer: example.com\napi: " + _yaml_string(raw) + "\n"))
+        assert loaded.api == expected, raw
+        host = expected if "." in expected else f"{expected}.example.com"
+        assert api_url(loaded.api, loaded.issuer) == "https://" + host
 
-    scheme_label, _job = _issue(tmp_path, _body(api="https://api"))
-    assert scheme_label["api"] == "https://api"
-    assert api_url(scheme_label["api"], "example.com") == "https://api.example.com"
+    issued_from = Settings.load(_config(tmp_path, 'issuer: example.com\napi: "https://shop.example.com"\n'))
+    cert, _job = issue_cert(_body(), issued_from, now=_NOW, lookup=signed_ds)
+    assert cert["api"] == "shop"
+    assert api_url(cert["api"], cert["issuer"]) == "https://shop.example.com"
+    assert "reqid" not in cert
+
+    full, _job = _issue(tmp_path, _body(), api="refresh.other.com")
+    assert full["api"] == "refresh.other.com"
+    assert api_url(full["api"], "example.com") == "https://refresh.other.com"
+    assert refresh_url(full["api"], "example.com") == "https://refresh.other.com/v1/refresh"
+
+    with pytest.raises(IssueError) as caught:
+        _issue(tmp_path, _body(api="shop"))
+    assert caught.value.status == 400
+    assert caught.value.error == "bad_request"
+    assert caught.value.message == "api is not a field of this request"
 
     for bad in (
+            "api.",
+            "https://api.example.com.",
+            "example.com.",
             "http://api.example.com",
             "api.example.com/v1",
             "https://api.example.com/v1",
@@ -401,19 +429,22 @@ def test_client_api_is_signed_unchanged(tmp_path):
             "",
             "API.example.com",
             "https://API.example.com",
-            None,
-            True,
+            "shop.example.com.",
     ):
-        with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, _body(api=bad))
-        assert caught.value.status == 400
-        assert caught.value.error == "bad_request"
+        with pytest.raises(ConfigError) as caught:
+            Settings.load(_config(tmp_path, "issuer: example.com\napi: " + _yaml_string(bad) + "\n"))
+        assert caught.value.error == "bad_api"
+        assert caught.value.message == "api is not a valid host name"
 
-    for dotted in ("api.", "https://api.example.com.", "example.com."):
-        with pytest.raises(IssueError) as caught:
-            _issue(tmp_path, _body(api=dotted))
-        assert caught.value.status == 400
-        assert caught.value.error == "trailing_dot"
+    for text in ("issuer: example.com\napi: 1\n", "issuer: example.com\napi:\n  - shop\n"):
+        with pytest.raises(ConfigError) as caught:
+            Settings.load(_config(tmp_path, text))
+        assert caught.value.error == "bad_api"
+        assert caught.value.message == "api must be a string"
+
+
+def _yaml_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def test_the_issuer_signs_es256_by_default_and_a_client_key_is_rejected(tmp_path):

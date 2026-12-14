@@ -76,7 +76,7 @@ def test_refresh_verifies_an_es384_holder_when_the_issuer_is_es256(tmp_path):
     assert alg.name == "ES384"
     user_name = generate("user.example", _NOW)
     refreshed, new_job = refresh_cert(
-        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10),
+        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10, action="refresh"),
         cfg,
         now=_NOW + 10,
         lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
@@ -92,7 +92,7 @@ def test_refresh_verifies_an_es256_holder_when_the_issuer_signs_es384(tmp_path):
     assert alg.name == "ES256"
     user_name = generate("user.example", _NOW)
     refreshed, new_job = refresh_cert(
-        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10),
+        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10, action="refresh"),
         cfg,
         now=_NOW + 10,
         lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
@@ -108,7 +108,7 @@ def test_an_es256_issuer_refreshes_an_es384_cert(tmp_path):
     user, _spki, _alg = app_key("ES384")
     user_name = generate("user.example", _NOW)
     refreshed, new_job = refresh_cert(
-        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10),
+        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10, action="refresh"),
         current,
         now=_NOW + 10,
         lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
@@ -126,14 +126,14 @@ def test_ack_and_revoke_accept_an_es384_holder_under_es256(tmp_path):
     domain = cert["payload"]["domain"]
     lookup = _asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"]))
     acked = ack_cert(
-        proof(user, user_name, domain, {"cert": cert}, _NOW + 5),
+        proof(user, user_name, domain, {"cert": cert}, _NOW + 5, action="ack"),
         cfg,
         lookup=lookup,
         now=_NOW + 5,
     )
     assert acked["pubkey"] == cert["pubkey"]
     revoked = revoke_cert(
-        proof(user, user_name, domain, {"cert": cert}, _NOW + 6),
+        proof(user, user_name, domain, {"cert": cert}, _NOW + 6, action="revoke"),
         cfg,
         lookup=lookup,
         now=_NOW + 6,
@@ -149,7 +149,7 @@ def test_other_txt_algorithms_are_rejected(tmp_path):
     domain = cert["payload"]["domain"]
     full = full_key_name(cert["pubkey"], cert["issuer"])
     issuer_key = _public_key(job, full)
-    body = proof(user, user_name, domain, {"cert": cert}, _NOW + 10)
+    body = proof(user, user_name, domain, {"cert": cert}, _NOW + 10, action="refresh")
 
     def lookup_user(strings):
 
@@ -188,7 +188,7 @@ def test_a_wider_signature_does_not_verify(tmp_path):
     cert, job = issued(_body(), cfg, now=_NOW, lookup=signed_ds)
     user, _spki, _alg = app_key("ES256")
     user_name = generate("user.example", _NOW)
-    body = proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10)
+    body = proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, _NOW + 10, action="refresh")
     raw = base64.b64decode(body["sig"])
     assert len(raw) == 64
     body["sig"] = base64.b64encode(raw + (b"\x00" * 32)).decode("ascii")

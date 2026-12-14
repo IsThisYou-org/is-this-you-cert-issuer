@@ -69,9 +69,9 @@ paths:
         Served only on the protected port. The public port answers
         HTTP 404 and does not sign.
 
-        The issuer adds `pubkey`, `issuer`, `start`, and `expiry`, then
-        signs. `api` is the refresh endpoint: the client's string when
-        they sent one, otherwise the label `api`.
+        The issuer adds `pubkey`, `issuer`, `api`, `start`, and `expiry`, then
+        signs. `api` is the configured refresh endpoint. A request
+        field named `api` is rejected.
         The issuer generates a fresh key, signs the cert, and drops
         the private key. The key is ES256 unless config `alg` is ES384.
         The response includes `sig`. The request has no `key` and no `alg`.
@@ -211,8 +211,10 @@ paths:
         must not follow an HTTP redirect. A redirect is a failed refresh.
         This operation never responds with a redirect.
 
-        The body carries the old signed cert and a signature from one
+        The body carries `payload.action` `refresh`, the old signed cert,
+        and a signature from one
         of the user's single-use keys published under the Signed Object's `issuer`.
+        `action` is signed. A missing or different value is HTTP 400 `bad_action`.
         The issuer keeps no cert store. It checks that the old cert is
         one it signed and that the key's TXT still validates under the
         DNSSEC walk, that the request signature validates under
@@ -257,6 +259,7 @@ paths:
                   start: 1700003600
                   expiry: 1700007200
                   payload:
+                    action: refresh
                     lifetime: 3600
                     cert:
                       pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
@@ -299,22 +302,22 @@ paths:
                   summary: the cert was not signed by this server
                   value:
                     error: not_our_cert
-                    message: the cert was not issued by this server
+                    message: payload.cert.issuer is not this server
                 key:
                   summary: the published key did not validate
                   value:
                     error: cert_key_invalid
-                    message: the cert's published key did not validate
+                    message: payload.cert.pubkey has no validated TXT
                 userKey:
                   summary: the user key is not a secure TXT under the domain
                   value:
                     error: user_key_not_signed
-                    message: the user key did not validate under issuer
+                    message: pubkey has no validated TXT under issuer
                 signature:
                   summary: the request signature did not verify
                   value:
                     error: bad_signature
-                    message: the request signature did not verify
+                    message: sig did not verify under pubkey
         "403":
           description: |
             `payload.domain` was registered after the cert's `start`.
@@ -360,7 +363,9 @@ paths:
       description: |
         Public port only. Posted as a Signed Object. `pubkey` and `sig`
         are a single-use key published under `issuer`, checked
-        with the same DNSSEC walk as refresh and holder revoke. Clients
+        with the same DNSSEC walk as refresh and holder revoke.
+        `payload.action` must be `ack`, and it is signed. A missing or
+        different value is HTTP 400 `bad_action`. Clients
         must not follow a redirect. This operation never responds with one.
 
         The issuer publishes a TXT only for a `<4x8>` id on its pending
@@ -397,6 +402,7 @@ paths:
                   start: 1700000000
                   expiry: 1700003600
                   payload:
+                    action: ack
                     cert:
                       pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
                       issuer: example.com
@@ -459,7 +465,9 @@ paths:
         On port 8080 the body is a holder Signed Object. Authentication
         matches refresh: the cert must be one this issuer signed, and
         `sig` must validate under a single-use key published at `issuer`.
-        `payload` holds only the full cert. No new cert is issued.
+        `payload.action` is `revoke`, and it is signed. A missing or
+        different value is HTTP 400 `bad_action`. `payload` holds
+        `action` and the full cert. No new cert is issued.
         A pending unpublished cert is dropped after that same check.
         An operator-shaped body on this port does not revoke.
 
@@ -509,6 +517,7 @@ paths:
                   start: 1700003600
                   expiry: 1700007200
                   payload:
+                    action: revoke
                     cert:
                       pubkey: dnrhrpr7-kbqkcpr7-eng1pffx-7atwre7z.iss1
                       issuer: example.com
@@ -557,17 +566,17 @@ paths:
                   summary: the published key did not validate
                   value:
                     error: cert_key_invalid
-                    message: the cert's published key did not validate
+                    message: payload.cert.pubkey has no validated TXT
                 expiryRequired:
                   summary: operator expiry was omitted before the rename
                   value:
                     error: expiry_required
-                    message: expiry is required before the cert expiry
+                    message: expiry is required before the cert's expiry
                 expiryMismatch:
                   summary: operator expiry was not rename_at
                   value:
                     error: expiry_mismatch
-                    message: expiry does not match the cert expiry
+                    message: expiry does not match the cert's expiry
         "413":
           description: The body is larger than 8192 bytes.
           content:
@@ -629,19 +638,6 @@ components:
             is error `lifetime_out_of_range`.
             Not copied into the cert.
           examples: [3600]
-        api:
-          type: string
-          description: |
-            Optional refresh endpoint. Copied into the cert unchanged on issue.
-            A refresh writes the issuer's current `api` instead.
-            No dot means a label under `issuer` (`api` means the host `api` plus `.` plus the issuer).
-            A dot means a full host. No path.
-            If omitted, the cert `api` is `api`.
-            A missing scheme means `https://` when a URL is built.
-            A value that ends with a dot is `trailing_dot`.
-            Clients POST the refresh straight to this host at `/v1/refresh`
-            and must not follow a redirect.
-          examples: ["api", "api.example.com", "https://api.example.com"]
         payload:
           $ref: "#/components/schemas/Payload"
 
@@ -673,6 +669,8 @@ components:
       description: |
         A Signed Object. `issuer` is the domain the holder's key is published under.
         `expiry` is at most one hour after `start`.
+        `payload.action` is `ack` and is signed. A missing or different
+        value is HTTP 400 `bad_action`.
         `payload.cert` is the cert being acked, including `sig`.
       properties:
         pubkey:
@@ -688,8 +686,14 @@ components:
         payload:
           type: object
           additionalProperties: false
-          required: [cert]
+          required: [action, cert]
           properties:
+            action:
+              type: string
+              const: ack
+              description: |
+                Must be `ack` for POST /v1/ack. Signed with the rest of the object.
+                A missing or different value is HTTP 400 `bad_action`.
             cert:
               $ref: "#/components/schemas/Cert"
         sig:
@@ -720,17 +724,16 @@ components:
         api:
           type: string
           description: |
-            Endpoint the app goes to when it needs the cert refreshed.
+            Endpoint the app goes to when it needs the cert refreshed or revoked.
             POST `/v1/refresh` on that host, directly.
             Clients must not follow an HTTP redirect. A redirect is a failed refresh.
             This service does not answer a refresh with a redirect.
-            No dot means a label under `issuer`. A dot means a full host.
-            No path. If the scheme is missing, `https://` is implied when a URL is built.
-            On issue, the signed value is the client's string, or `api` when the client omitted it.
-            On refresh, the signed value is the issuer's current `api`.
+            A label with no dot means `<label>.<issuer>`. A dotted name is the full host.
+            No path and no scheme. The URL is `https://` plus that host.
+            Issue and refresh both write the configured value.
             If that value changes, the previous endpoint must keep serving refreshes
             for `max_lifetime` plus `refresh_grace` seconds.
-          examples: ["api", "https://api.example.com"]
+          examples: ["api", "refresh.other.com"]
         start:
           type: integer
           description: Unix time, seconds, when the cert was signed.
@@ -777,7 +780,7 @@ components:
         The signed payload keeps the list as sent.
         Absent `permit` means issuer-only.
         `["*"]` means anywhere, used for age and ID.
-        Entries match the endpoint host exactly.
+        Entries match the challenge `payload.reply` host exactly.
         `color` and `label` are display only and are copied as sent.
         `req` is not a cert field. A payload that carries it is rejected.
         `until` is the contract end, Unix seconds. When set it must be
@@ -813,7 +816,7 @@ components:
           description: |
             Domains the cert may be submitted to. Only when `cert` is a non-empty list.
             Absent means issuer-only.
-            `*` means any host. Exact host match.
+            `*` means any host. Exact host match against a challenge's `payload.reply`.
           examples: [["*"], ["ebay.com"]]
         color:
           type: string
@@ -834,7 +837,8 @@ components:
       description: |
         The same Signed Object as ack. Sent directly to the `api` host in
         `payload.cert`, path `/v1/refresh`. Do not follow a redirect.
-        The issuer generates the new key. `payload.lifetime` is optional.
+        `payload.action` is `refresh` and is signed. The issuer generates
+        the new key. `payload.lifetime` is optional.
       properties:
         pubkey:
           type: string
@@ -848,8 +852,14 @@ components:
         payload:
           type: object
           additionalProperties: false
-          required: [cert]
+          required: [action, cert]
           properties:
+            action:
+              type: string
+              const: refresh
+              description: |
+                Must be `refresh` for POST /v1/refresh. Signed with the rest of the object.
+                A missing or different value is HTTP 400 `bad_action`.
             cert:
               $ref: "#/components/schemas/Cert"
             lifetime:
@@ -872,7 +882,8 @@ components:
       required: [pubkey, issuer, start, expiry, payload, sig]
       description: |
         Holder revoke on port 8080. The same Signed Object as ack.
-        `payload` holds only `cert`. Sent directly to the `api` host
+        `payload.action` is `revoke` and is signed. `payload` holds
+        `action` and `cert`. Sent directly to the `api` host
         in that cert, path `/v1/revoke`.
       properties:
         pubkey:
@@ -886,8 +897,15 @@ components:
         payload:
           type: object
           additionalProperties: false
-          required: [cert]
+          required: [action, cert]
           properties:
+            action:
+              type: string
+              const: revoke
+              description: |
+                Must be `revoke` for holder POST /v1/revoke. Signed with the rest of the object.
+                A missing or different value is HTTP 400 `bad_action`.
+                Operator revoke on the protected port is not this object.
             cert:
               $ref: "#/components/schemas/Cert"
         sig:
@@ -930,8 +948,8 @@ components:
             `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
             `dnssec_bogus` when a DNSSEC signature on the chain did not validate.
             `contract_expired` when `payload.until` is not after `start`, including a refresh after `until`.
-            `trailing_dot` when `api` ends with a dot.
-            `not_a_list` when `cert` or `permit` is present and is not a list of strings.
+            `bad_action` when `payload.action` is missing or is not the action for that path.
+            `not_a_list` when `payload.cert` or `payload.permit` is present and is not a list of strings.
             `permit_without_certs` when `permit` is present and `cert` is absent or empty.
             `not_our_cert` when a cert was not signed by this server, or an operator pubkey is not a 4×8 id for this server.
             `cert_key_invalid` when the cert's published key did not validate, or an operator pubkey is neither pending nor published.
@@ -942,7 +960,7 @@ components:
             `not_found` when a route is requested on the wrong port (HTTP 404).
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
             `domain_reregistered` when a refresh finds an RDAP registration date later than the cert `start` (HTTP 403).
-            `bad_request` for other refusals, including `payload.req` and a `color` that is not `#RRGGBB`.
+            `bad_request` for other refusals, including a body that is not a JSON object, an unknown field such as `api` on sign, `payload.req`, and a `color` that is not `#RRGGBB`.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["missing_domain"]
         message:

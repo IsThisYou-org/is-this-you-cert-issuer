@@ -32,7 +32,8 @@ Only these top-level fields are accepted. Any other top-level field is HTTP 400.
 | --- | --- | --- |
 | `payload` | yes | The client's data. Copied into the cert unchanged, apart from the checks below. |
 | `lifetime` | no | Seconds the document should live. Outside the configured min and max is HTTP 400, error `lifetime_out_of_range`. Not copied into the cert. When omitted, a payload with a non-empty `cert` list uses `cert_default_lifetime` (90 days). An absent or empty `cert` list uses `non_cert_default_lifetime` (1 hour). |
-| `api` | no | Endpoint the app uses to refresh the cert. No dot means a label under `issuer` (`api` is `api.example.com`). A dot means a full host. `https://` is implied when no scheme is given. Copied into the cert unchanged. If omitted, the cert `api` is `api`. |
+
+The cert's `api` comes from config. It is not a request field. A body that includes `api` is HTTP 400, and the message names that field.
 
 `payload.domain` is required only when `payload.cert` is a non-empty list. An `info` request, with no cert list, may omit it.
 
@@ -65,13 +66,13 @@ Fields inside `payload`:
 {"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["*"],"color":"#336699","label":"Age"}}
 ```
 
-In this age example, `permit` `["*"]` lets any site that asks for the age cert name its own API endpoint in its challenge, so the attestation goes straight to that site instead of to the issuer's `api`.
+In this age example, `permit` `["*"]` lets any site that asks for the age cert set `payload.reply` on its challenge, so the attestation goes straight to that host instead of to the issuer's `api`.
 
-The cert's own `api` is always allowed. `permit` only adds extra endpoints.
+The cert's own `api` is always allowed. `permit` only adds hosts a challenge may name in `payload.reply`.
 
 An issuer at `ebay-keys.com` with `permit` `["ebay.com"]` lets attestations go to `ebay.com`.
 
-`permit` entries match the endpoint's host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
+`permit` entries match the `payload.reply` host exactly. `ebay.com` does not cover `api.ebay.com`, and `*` means any host.
 
 ### Response
 
@@ -81,7 +82,7 @@ HTTP 201. JSON object.
 | --- | --- |
 | `pubkey` | `<4x8>[.server_id]`, for example `<4x8>.iss1`. |
 | `issuer` | Says who is issuing the cert. Mostly for users, and so sites can decide which issuers' certs they will accept. Maybe a website at that domain, otherwise RDAP for the registrant, or a TXT record at the zone apex. Nothing is mandatory. |
-| `api` | Endpoint the app goes to when it needs the cert refreshed. No dot means a label under `issuer`. A dot means a full host. If no scheme is given, `https://` is implied. On issue, the signed value is the one you sent, or `api` when you omitted it. On refresh, it is the issuer's current `api`. |
+| `api` | Endpoint for refresh and revoke. A label with no dot means `<label>.<issuer>`. A dotted name is the full host. The URL is `https://` plus that host. Issue and refresh both write the configured value. |
 | `start` | Unix time, seconds. |
 | `expiry` | Unix time, seconds. `start` plus `lifetime`, and not after `payload.until` when that is set. |
 | `payload` | Your payload, unchanged. `domain` is present when the request was a cert. |
@@ -102,8 +103,8 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `domain_not_signed` | The chain proves there is no DS, or the name does not exist. |
 | 400 | `dnssec_bogus` | A DNSSEC signature on the chain did not validate. |
 | 400 | `contract_expired` | `payload.until` is not after `start`. The same error refuses a refresh after `until`. |
-| 400 | `trailing_dot` | `api` ends with a dot. |
-| 400 | `not_a_list` | `cert` or `permit` is present and is not a list of strings. |
+| 400 | `bad_action` | `payload.action` is missing, or it is not the action for that path: `ack` on `POST /v1/ack`, `refresh` on `POST /v1/refresh`, `revoke` on holder `POST /v1/revoke`. |
+| 400 | `not_a_list` | `payload.cert` or `payload.permit` is present and is not a list of strings. |
 | 400 | `permit_without_certs` | `permit` is present and `cert` is absent or empty. |
 | 400 | `not_our_cert` | The cert presented for refresh or holder revoke was not signed by this server, or the signature does not match the published key. An operator `pubkey` that is not a 4×8 id for this server is the same error. |
 | 400 | `cert_key_invalid` | The key TXT for this moment is not published under a validated chain, or an operator revoke names a pubkey that is neither pending nor published. Before `expiry` that name is the Key FQDN. After `expiry` it is the `exp-` name. A key deleted when the grace period ends, or by revoke, cannot be refreshed. |
@@ -113,7 +114,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | Bad JSON, an unknown field, `payload.req`, `payload.color` not `#RRGGBB`, `payload.until` or operator `expiry` not a whole number. |
+| 400 | `bad_request` | The body is empty, is not JSON, or is not a JSON object. An unknown field, including `api` on sign. `payload.req`. `payload.color` not `#RRGGBB`. `payload.until` or operator `expiry` not a whole number. The `Content-Type` header must be `application/json`. |
 | 404 | `not_found` | `POST /v1/sign` on the public port, or `POST /v1/refresh` or `POST /v1/ack` on the protected port. |
 | 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |
@@ -135,11 +136,11 @@ The app posts a Signed Object. Refresh and holder revoke use the same object. Th
 | `issuer` | yes | Domain that key is published under. When the cert has `payload.domain`, this is that domain. |
 | `start` | yes | Unix seconds. |
 | `expiry` | yes | Unix seconds, at most one hour after `start`. A longer window, or an `expiry` that is not still ahead, is refused. |
-| `payload` | yes | What this request needs. For ack, `cert`: the signed cert this server returned. |
+| `payload` | yes | `action` and `cert`. `action` must be `ack`, and it is signed with the rest of the object. A missing or different value is HTTP 400 `bad_action`. `cert` is the signed cert this server returned. |
 | `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this object with `sig` left out. |
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700000000,"expiry":1700003600,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700000000,"expiry":1700003600,"payload":{"action":"ack","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
 ```
 
 The user's key is a TXT at `pubkey` + `.` + `issuer`. The same walk validates that TXT. There is no `lifetime` on an ack, and no request id. Clients must not follow a redirect. This service does not send one.
@@ -154,14 +155,14 @@ Until the new cert is acked, the old key stays where it is: the live name before
 
 `POST /v1/refresh` on the public port.
 
-The app refreshes by posting straight to the `api` endpoint named in the cert it holds. Build the URL from that `api` (no dot is a label under `issuer`, a dot is a full host, and `https://` is implied) and add the path `/v1/refresh`. For the default `api` label that is `https://api.example.com/v1/refresh`.
+The app refreshes by posting straight to the `api` endpoint named in the cert it holds. Build the URL from that stored `api`: a label with no dot is that label under `issuer`, a dotted name is the host, and the scheme is `https`. Add the path `/v1/refresh`. For the default label `api` that is `https://api.example.com/v1/refresh`.
 
 Clients must not follow an HTTP redirect. A redirect is a failed refresh. This service never answers a refresh with a redirect.
 
-The body is the same Signed Object as ack. `payload.cert` is the old signed cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default. The issuer generates the new cert key. The request has no `key`.
+The body is the same Signed Object as ack. `payload.action` is `refresh`, and it is signed. A missing or different value is HTTP 400 `bad_action`. `payload.cert` is the old signed cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default. The issuer generates the new cert key. The request has no `key`.
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"refresh","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
 ```
 
 There is no `reqid`. The cert's `pubkey` names it.
@@ -175,7 +176,7 @@ The issuer checks, and keeps no record of the cert:
 3. When `payload.until` is set, `start` is before it. After `until` the answer is HTTP 400 `contract_expired`, even when the `exp-` key is still published. A payload with no `until` has no contract end.
 4. When `payload.domain` is set, its RDAP `registration` event is read. The server comes from the IANA bootstrap file at `https://data.iana.org/rdap/dns.json`. If that date is later than the cert's `start`, the answer is HTTP 403 `domain_reregistered`. If the TLD has no RDAP server, the response has no registration event, or the lookup fails or times out (5 seconds), the refresh continues and a warning is logged.
 
-It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's current `api` (the label `api`). `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. The old key stays published until the new cert is acked. That ack removes it, including the `exp-` name if the key has already moved. Revoke deletes a published key immediately, and a revoked cert cannot be refreshed.
+It then issues a new cert: a new single-use `pubkey`, the payload copied unchanged, and `api` set to the issuer's configured `api`. The default is the label `api`. `expiry` is the new `start` plus `lifetime`, and not after `payload.until` when that is set. The default lifetime follows the copied payload, the same way as issue. The old key stays published until the new cert is acked. That ack removes it, including the `exp-` name if the key has already moved. Revoke deletes a published key immediately, and a revoked cert cannot be refreshed.
 
 A verifier MUST check `expiry` and MUST NOT treat a published key as proof the cert is still valid. Looking up the name in the cert after `expiry` returns NXDOMAIN. The `exp-` name exists only so the holder can refresh.
 
@@ -195,10 +196,10 @@ A verifier MUST check `expiry` and MUST NOT treat a published key as proof the c
 
 `POST /v1/revoke` on port 8080, on the `api` host named in the cert. Send it there directly. A redirect is a failed revoke. This service does not answer with one.
 
-The body is the same Signed Object as ack, signed with the holder's key. `payload` holds only `cert`, the full cert. There is no `key` and no `lifetime`.
+The body is the same Signed Object as ack, signed with the holder's key. `payload.action` is `revoke`, and it is signed. A missing or different value is HTTP 400 `bad_action`. `payload` holds `action` and `cert`, the full cert. There is no `key` and no `lifetime`.
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"revoke","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
 ```
 
 There is no request id. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. A pending unpublished cert is removed after the same signature check. If the name for this moment is already gone, and the cert is not pending, the error is `cert_key_invalid`.
@@ -334,11 +335,12 @@ You should see `"ES256"` and the base64 key. With `alg: ES384` in the config, th
 
 ## Config
 
-The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key has a built-in default, so a file that only sets `issuer` is enough. A missing file fails start-up because `issuer` is absent. Bad YAML, a value that is not a mapping, an unknown key, a wrong type, a missing `issuer`, or a value outside its range is logged to syslog and that process sleeps instead of restarting. `etc/config.yaml.example` is the same list.
+The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key has a built-in default, so a file that only sets `issuer` is enough. A missing file fails start-up because `issuer` is absent. Bad YAML, a value that is not a mapping, an unknown key, a wrong type, a missing `issuer`, an invalid `api`, or a value outside its range is logged to syslog and that process sleeps instead of restarting. `etc/config.yaml.example` is the same list.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `issuer` | required | Domain in the cert, and the last part of the Key FQDN. When the request omits `api`, the cert `api` is the label `api`. There is no built-in domain. |
+| `issuer` | required | Domain in the cert, and the last part of the Key FQDN. There is no built-in domain. |
+| `api` | `api` | Host written into the cert for refresh and revoke. A label with no dot means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped. A trailing `.<issuer>` is stripped when that leaves a single label. The stored value is that label or the dotted host. An invalid value, including one that ends with a dot, stops start-up (`bad_api`). The message says `api` is not a valid host name. A value that is not a string says `api` must be a string. |
 | `alg` | `ES256` | Algorithm for a cert key this server creates. `ES256` or `ES384`, the same strings as a pubkey TXT. One value for the whole server. Ack, refresh, and holder revoke accept either algorithm from the key's TXT. `POST /v1/sign` does not take this field. |
 | `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
 | `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |

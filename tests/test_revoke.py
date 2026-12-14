@@ -108,7 +108,7 @@ def test_revoke_http_is_not_a_redirect(tmp_path):
 
 def _request(user, user_name, cert, now=_NOW):
     domain = cert["payload"].get("domain", "signed.example")
-    return proof(user, user_name, domain, {"cert": cert}, now)
+    return proof(user, user_name, domain, {"action": "revoke", "cert": cert}, now)
 
 
 def _public_key(job, full_name):

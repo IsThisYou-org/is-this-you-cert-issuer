@@ -5,6 +5,8 @@ empty mapping. Every key has a built-in default except ``issuer``,
 which names the zone and has no safe stand-in. A missing ``issuer``
 is a start-up error. Ports and the TXT TTL are fixed in code.
 ``alg`` selects ES256 or ES384. The built-in default is ES256.
+``api`` is the cert endpoint for refresh and revoke. It is not taken
+from the client's request. A missing ``api`` is the label ``api``.
 
 ``SYSLOG_SERVER`` and ``SYSLOG_STDOUT`` stay in the environment. The
 syslog start script reads them before Python runs.
@@ -55,8 +57,9 @@ SOA_TTL = 300
 TSIG_NAME = "ity-update."
 TSIG_ALGORITHM = "hmac-sha256"
 
-# Signed when a request omits api. A label under the issuer domain.
+# Stored when config omits api. A label under the issuer domain.
 DEFAULT_API = "api"
+_API_PREFIX = "https://"
 
 # JSON DoH base URL. The lookup is ``{base}?name=&type=&do=1``.
 DEFAULT_DOH_API = "https://api.isthisyou.org"
@@ -78,11 +81,17 @@ _CONFIG_KEYS = frozenset({
     "allow_transfer",
     "doh_api",
     "alg",
+    "api",
 })
 
 
 class ConfigError(ValueError):
     """The process cannot start with these settings."""
+
+    def __init__(self, message: str, *, error: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.error = error
 
 
 @dataclass(frozen=True)
@@ -104,16 +113,8 @@ class Settings:
     doh_api: str = DEFAULT_DOH_API
     refresh_grace: int = DEFAULT_REFRESH_GRACE
     alg: str = DEFAULT_ALG
-
-    @property
-    def api(self) -> str:
-        """Default cert ``api`` when the request omits one.
-
-        The short label ``api``. A client-supplied value is stored as
-        given and is not passed through here.
-        """
-
-        return DEFAULT_API
+    # Stored form: one label, or a dotted host. Not a URL.
+    api: str = DEFAULT_API
 
     @property
     def zone(self) -> str:
@@ -163,6 +164,7 @@ class Settings:
             doh_api=_doh_api(_text(raw, "doh_api", DEFAULT_DOH_API)),
             refresh_grace=grace,
             alg=_alg(raw),
+            api=_config_api(raw, issuer),
         )
 
 
@@ -178,6 +180,42 @@ def _alg(raw: dict) -> str:
     if text not in ALGORITHMS:
         raise ConfigError("alg must be " + " or ".join(sorted(ALGORITHMS)))
     return text
+
+
+def _config_api(raw: dict, issuer: str) -> str:
+    """The stored cert ``api``. Missing means the label ``api``."""
+
+    if "api" not in raw or raw["api"] is None:
+        return normalise_api(DEFAULT_API, issuer)
+    value = raw["api"]
+    if not isinstance(value, str):
+        raise ConfigError("api must be a string", error="bad_api")
+    return normalise_api(value.strip(), issuer)
+
+
+def normalise_api(value: str, issuer: str) -> str:
+    """Stored form of config ``api``.
+
+    Strip a leading ``https://``. Then strip a trailing ``.<issuer>``
+    when that leaves a single label. The stored value is that label,
+    meaning ``<label>.<issuer>``, or a dotted host name.
+
+    An invalid value, including one that ends with a dot, is
+    ``bad_api``.
+    """
+
+    host = value[len(_API_PREFIX):] if value.startswith(_API_PREFIX) else value
+    suffix = "." + issuer
+    if host.endswith(suffix):
+        label = host[:-len(suffix)]
+        if label != "" and "." not in label:
+            host = label
+    if host == "" or host.endswith(".") or "://" in host or any(mark in host for mark in "/?#@"):
+        raise ConfigError("api is not a valid host name", error="bad_api")
+    try:
+        return _hostname(host, "api")
+    except ConfigError as exc:
+        raise ConfigError("api is not a valid host name", error="bad_api") from exc
 
 
 def _doh_api(value: str) -> str:

@@ -4,6 +4,9 @@
 # A missing issuer, or a bad value, is logged to syslog and start-up stops.
 issuer: example.com
 # alg: ES256
+# Cert api. A label under issuer, or a dotted host. https:// is stripped.
+# A trailing .<issuer> that leaves one label is stripped. Default: api.
+# api: api
 # server_id: iss1
 # min_lifetime: 60
 # max_lifetime: 7776000
