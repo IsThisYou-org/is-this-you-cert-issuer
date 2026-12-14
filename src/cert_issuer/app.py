@@ -7,6 +7,7 @@ operator API: sign and operator revoke. 8081 must not be published.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -150,26 +151,39 @@ def create_app(settings: Settings | None = None, spool_dir: Path | None = None, 
             return None
 
     def _missing():
-        return jsonify(error="not_found", message="not found"), 404
+        port = _listener()
+        where = f"port {port}" if port is not None else "this port"
+        return jsonify(error="not_found", message=f"{request.method} {request.path} is not served on {where}"), 404
 
     def _json_body():
         content_type = request.content_type or ""
         if not content_type.startswith("application/json"):
-            return None, (jsonify(error="bad_request", message="Content-Type must be application/json"), 400)
+            return None, (jsonify(error="bad_request",
+                                  message="the Content-Type header must be application/json"), 400)
         if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
-            return None, (jsonify(error="payload_too_large", message="request body is too large"), 413)
-        body = request.get_json(silent=True)
-        if body is None:
-            return None, (jsonify(error="bad_request", message="body is not JSON"), 400)
+            return None, (jsonify(error="payload_too_large",
+                                  message="the request body is larger than 8192 bytes"), 413)
+        raw = request.get_data(cache=True)
+        if len(raw) > MAX_BODY_BYTES:
+            return None, (jsonify(error="payload_too_large",
+                                  message="the request body is larger than 8192 bytes"), 413)
+        if raw == b"":
+            return None, (jsonify(error="bad_request", message="the request body is empty"), 400)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except UnicodeError:
+            return None, (jsonify(error="bad_request", message="the request body is not UTF-8"), 400)
+        except json.JSONDecodeError:
+            return None, (jsonify(error="bad_request", message="the request body is not JSON"), 400)
         return body, None
 
     @app.errorhandler(404)
     def not_found(_exc):
-        return jsonify(error="not_found", message="not found"), 404
+        return jsonify(error="not_found", message=f"{request.method} {request.path} was not found"), 404
 
     @app.errorhandler(413)
     def too_large(_exc):
-        return jsonify(error="payload_too_large", message="request body is too large"), 413
+        return jsonify(error="payload_too_large", message="the request body is larger than 8192 bytes"), 413
 
     return app
 

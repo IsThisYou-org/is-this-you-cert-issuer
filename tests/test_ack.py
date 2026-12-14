@@ -97,7 +97,7 @@ def test_revoke_while_pending_drops_the_entry(tmp_path):
     user, user_name, lookup = _domain_key()
     public, protected = _clients(cfg, lookup)
     cert = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
-    revoked = public.post("/v1/revoke", json=_proof(user, user_name, cert))
+    revoked = public.post("/v1/revoke", json=_proof(user, user_name, cert, action="revoke"))
     assert revoked.status_code == 200
     assert revoked.get_json() == {"pubkey": cert["pubkey"]}
     assert not (cfg.pending_dir / cert["pubkey"].split(".", 1)[0]).exists()
@@ -133,6 +133,40 @@ def test_sweep_drops_an_expired_entry(tmp_path):
     assert list(cfg.pending_dir.iterdir()) == []
 
 
+def test_action_must_match_the_path_and_is_signed(tmp_path):
+    cfg = settings(tmp_path)
+    user, user_name, lookup = _domain_key()
+    public, protected = _clients(cfg, lookup)
+    cert = protected.post("/v1/sign", json={"payload": _payload()}).get_json()
+
+    missing = public.post("/v1/ack", json=proof(user, user_name, "signed.example", {"cert": cert}, int(cert["start"])))
+    assert missing.status_code == 400
+    assert missing.get_json()["error"] == "bad_action"
+    assert missing.get_json()["message"] == 'payload.action must be "ack" for POST /v1/ack'
+
+    wrong = public.post("/v1/ack", json=_proof(user, user_name, cert, action="refresh"))
+    assert wrong.status_code == 400
+    assert wrong.get_json()["error"] == "bad_action"
+
+    refresh = public.post("/v1/refresh", json=_proof(user, user_name, cert, action="ack"))
+    assert refresh.status_code == 400
+    body = refresh.get_json()
+    assert body["error"] == "bad_action"
+    assert body["message"] == 'payload.action must be "refresh" for POST /v1/refresh'
+
+    revoke = public.post("/v1/revoke", json=_proof(user, user_name, cert, action="ack"))
+    assert revoke.status_code == 400
+    assert revoke.get_json()["message"] == 'payload.action must be "revoke" for POST /v1/revoke'
+
+    tampered = _proof(user, user_name, cert, action="ack")
+    tampered["payload"] = dict(tampered["payload"])
+    tampered["payload"]["action"] = "refresh"
+    changed = public.post("/v1/refresh", json=tampered)
+    assert changed.status_code == 400
+    assert changed.get_json()["error"] == "bad_signature"
+    assert "sig" in changed.get_json()["message"]
+
+
 def test_signed_object_window(tmp_path):
     cfg = settings(tmp_path)
     user = ec.generate_private_key(ec.SECP256R1())
@@ -142,10 +176,10 @@ def test_signed_object_window(tmp_path):
         ack_cert(long, cfg, lookup=signed_ds, now=_NOW)
     assert "one hour" in str(caught.value)
 
-    stale = proof(user, name, "signed.example", {"cert": {}}, _NOW - 120, window=60)
+    stale = proof(user, name, "signed.example", {"action": "ack", "cert": {}}, _NOW - 120, window=60)
     with pytest.raises(IssueError) as caught:
         ack_cert(stale, cfg, lookup=signed_ds, now=_NOW)
-    assert "expired" in str(caught.value)
+    assert "expiry" in str(caught.value)
 
 
 def test_ack_library_clock_rejects_a_late_request(tmp_path):
@@ -184,7 +218,7 @@ def test_refresh_key_waits_for_its_own_ack(tmp_path):
     user, user_name, lookup = _domain_key(cert, job)
     client = public_client(create_app(cfg, check_dns=lambda: True, lookup=lookup))
     before = len(pending(cfg.spool_dir))
-    refreshed = client.post("/v1/refresh", json=_proof(user, user_name, cert, lifetime=30))
+    refreshed = client.post("/v1/refresh", json=_proof(user, user_name, cert, lifetime=30, action="refresh"))
     assert refreshed.status_code == 201
     body = refreshed.get_json()
     assert body["pubkey"] != cert["pubkey"]
@@ -227,11 +261,11 @@ def _domain_key(cert=None, job=None):
     return user, user_name, lookup
 
 
-def _proof(user, user_name, cert, lifetime=None, now=None):
+def _proof(user, user_name, cert, lifetime=None, now=None, action="ack"):
     import time
 
     stamp = int(time.time()) if now is None else now
-    payload = {"cert": cert}
+    payload = {"action": action, "cert": cert}
     if lifetime is not None:
         payload["lifetime"] = lifetime
     domain = "signed.example"

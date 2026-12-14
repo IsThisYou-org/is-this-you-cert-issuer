@@ -80,7 +80,7 @@ def test_refresh_add_deletes_the_old_key_in_the_same_update(tmp_path):
     user_name = generate("user.example", _NOW)
     when = _NOW + 5
     new_cert, new_job = refresh_cert(
-        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, when),
+        proof(user, user_name, cert["payload"]["domain"], {"cert": cert}, when, action="refresh"),
         cfg,
         now=when,
         lookup=_asking([], cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),

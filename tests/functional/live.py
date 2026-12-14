@@ -70,15 +70,11 @@ def main() -> None:
         _expect_sign_refused(public_port)
         _expect_bad_domain(operator_port)
         _expect_error(operator_port, UNSIGNED, "domain_not_signed")
+        _expect_client_api_rejected(operator_port)
         signed_certs = []
-        posts = (
-            (None, DOMAIN),
-            ("api.example.com", DOMAIN),
-            (None, HANDSHAKE),
-        )
-        for api, domain in posts:
-            cert = _post(operator_port, dns_port, api, domain)
-            _check_cert_shape(cert, api, domain)
+        for domain in (DOMAIN, HANDSHAKE):
+            cert = _post(operator_port, dns_port, domain)
+            _check_cert_shape(cert, domain)
             signed_certs.append(cert)
         _expect_ack_needs_domain_key(public_port, signed_certs[0])
         _expect_refresh_refused(public_port, signed_certs[0])
@@ -198,7 +194,7 @@ def _issuer_post(url: str, payload: dict, timeout: float):
     return status, body
 
 
-def _post(port: int, dns_port: int, api: str | None, domain: str):
+def _post(port: int, dns_port: int, domain: str):
     payload = {
         "lifetime": LIFETIME,
         "payload": {
@@ -208,8 +204,6 @@ def _post(port: int, dns_port: int, api: str | None, domain: str):
             "permit": ["*"],
         },
     }
-    if api is not None:
-        payload["api"] = api
     status, body = _issuer_post(f"http://127.0.0.1:{port}/v1/sign", payload, 140)
     if 300 <= status < 400:
         raise SystemExit(f"redirect is a failed refresh: {status} {body!r}")
@@ -227,6 +221,27 @@ def _post(port: int, dns_port: int, api: str | None, domain: str):
     return body
 
 
+def _expect_client_api_rejected(port: int) -> None:
+    status, body = _issuer_post(
+        f"http://127.0.0.1:{port}/v1/sign",
+        {
+            "api": "other.example",
+            "lifetime": LIFETIME,
+            "payload": {
+                "domain": DOMAIN,
+                "until": UNTIL,
+                "cert": ["age_18-20"],
+                "permit": ["*"],
+            },
+        },
+        40,
+    )
+    if status != 400 or not isinstance(body, dict) or body.get("error") != "bad_request":
+        raise SystemExit(f"client api was not rejected: {status} {body!r}\n{_logs()}")
+    if body.get("message") != "api is not a field of this request":
+        raise SystemExit(f"client api message was wrong: {body!r}")
+
+
 def _phone(cert: dict, payload: dict) -> dict:
     now = int(time.time())
     return {
@@ -242,7 +257,10 @@ def _phone(cert: dict, payload: dict) -> dict:
 def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/ack",
-        _phone(cert, {"cert": cert}),
+        _phone(cert, {
+            "action": "ack",
+            "cert": cert
+        }),
         140,
     )
     if 300 <= status < 400:
@@ -251,14 +269,13 @@ def _expect_ack_needs_domain_key(port: int, cert: dict) -> None:
         raise SystemExit(f"ack was not refused: {status} {body!r}\n{_logs()}")
 
 
-def _check_cert_shape(cert: dict, api: str | None, domain: str) -> None:
+def _check_cert_shape(cert: dict, domain: str) -> None:
     if "alg" in cert or "lifetime" in cert or "until" in cert or "reqid" in cert or "key" in cert or "sig" not in cert:
         raise SystemExit(f"cert fields are wrong: {sorted(cert)}")
-    expected = "api" if api is None else api
-    if cert.get("issuer") != ISSUER or cert["api"] != expected:
+    if cert.get("issuer") != ISSUER or cert.get("api") != "shop":
         raise SystemExit(f"issuer fields are wrong: {cert.get('issuer')} {cert.get('api')}")
-    if api_url(cert["api"], ISSUER) != f"https://api.{ISSUER}":
-        raise SystemExit(f"api URL was not https: {api_url(cert['api'], ISSUER)}")
+    if api_url(cert["api"], ISSUER) != f"https://shop.{ISSUER}":
+        raise SystemExit(f"api URL was not https://shop.{ISSUER}: {api_url(cert['api'], ISSUER)}")
     if cert["expiry"] - cert["start"] != LIFETIME:
         raise SystemExit("lifetime was not applied to expiry")
     payload = cert.get("payload")
@@ -402,6 +419,7 @@ def _data_dir() -> Path:
         "\n".join([
             f"issuer: {ISSUER}",
             f"server_id: {SERVER_ID}",
+            "api: https://shop.example.com",
             "min_lifetime: 1",
             f"refresh_grace: {GRACE}",
             "notify:",
@@ -471,7 +489,10 @@ def _expect_error(port: int, domain: str, error: str) -> None:
 def _expect_refresh_refused(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/refresh",
-        _phone(cert, {"cert": cert}),
+        _phone(cert, {
+            "action": "refresh",
+            "cert": cert
+        }),
         140,
     )
     if 300 <= status < 400:
@@ -483,7 +504,10 @@ def _expect_refresh_refused(port: int, cert: dict) -> None:
 def _expect_revoke_refused(port: int, cert: dict) -> None:
     status, body = _issuer_post(
         f"http://127.0.0.1:{port}/v1/revoke",
-        _phone(cert, {"cert": cert}),
+        _phone(cert, {
+            "action": "revoke",
+            "cert": cert
+        }),
         140,
     )
     if 300 <= status < 400:

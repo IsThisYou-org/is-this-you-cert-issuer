@@ -142,10 +142,27 @@ def test_bad_json(tmp_path):
     client, _app = _client(tmp_path)
     response = client.post("/v1/sign", data=b"[]", content_type="application/json")
     assert response.status_code == 400
-    assert response.get_json()["error"] == "bad_request"
+    body = response.get_json()
+    assert body["error"] == "bad_request"
+    assert body["message"] == "the request body must be a JSON object"
 
     plain = client.post("/v1/sign", data=b"{}", content_type="text/plain")
     assert plain.status_code == 400
+    assert plain.get_json()["message"] == "the Content-Type header must be application/json"
+
+    empty = client.post("/v1/sign", data=b"", content_type="application/json")
+    assert empty.status_code == 400
+    assert empty.get_json()["message"] == "the request body is empty"
+
+    broken = client.post("/v1/sign", data=b"{", content_type="application/json")
+    assert broken.status_code == 400
+    assert broken.get_json()["message"] == "the request body is not JSON"
+
+    public = public_client(_app)
+    missing = public.post("/v1/sign", json={"payload": _claim()})
+    assert missing.status_code == 404
+    assert "POST /v1/sign" in missing.get_json()["message"]
+    assert "8080" in missing.get_json()["message"]
 
 
 def test_health_and_index(tmp_path):

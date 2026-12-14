@@ -29,18 +29,18 @@ _NOW = 1_700_000_000
 
 
 def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
-    cfg = settings(tmp_path)
+    issued_with = settings(tmp_path)
+    cfg = settings(tmp_path, api="shop")
     cert, job = issued(
         {
-            "api": "shop",
             "lifetime": 90,
             "payload": claim(now=_NOW, color="#336699", label="Age")
         },
-        cfg,
+        issued_with,
         now=_NOW,
         lookup=signed_ds,
     )
-    assert cert["api"] == "shop"
+    assert cert["api"] == "api"
     issuer_key = _public_key(job, full_key_name(cert["pubkey"], cert["issuer"]))
     user = ec.generate_private_key(ec.SECP256R1())
     user_name = generate("user.example", _NOW)
@@ -59,7 +59,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
         proof(user, user_name, domain, {
             "cert": cert,
             "lifetime": 30
-        }, _NOW + 10),
+        }, _NOW + 10, action="refresh"),
         cfg,
         now=_NOW + 10,
         lookup=lookup,
@@ -67,7 +67,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
 
     assert refreshed["pubkey"] != cert["pubkey"]
     assert refreshed["api"] == cfg.api
-    assert refreshed["api"] == "api"
+    assert refreshed["api"] == "shop"
     assert refreshed["issuer"] == cert["issuer"]
     assert refreshed["start"] == _NOW + 10
     assert refreshed["expiry"] == _NOW + 40
@@ -81,7 +81,7 @@ def test_refresh_copies_payload_and_writes_the_current_api(tmp_path):
     request = _request(user, user_name, cert, lifetime=100, now=when)
     capped, _job = refresh_cert(request, cfg, now=when, lookup=lookup)
     assert capped["expiry"] == cert["payload"]["until"]
-    assert capped["api"] == "api"
+    assert capped["api"] == "shop"
 
 
 def test_refresh_before_expiry_reads_the_live_name(tmp_path):
@@ -227,7 +227,7 @@ def test_revoke_of_a_live_cert_rejects_a_later_refresh(tmp_path):
     user_name = generate("user.example", _NOW)
     seen = []
     result = revoke_cert(
-        _request(user, user_name, cert),
+        _request(user, user_name, cert, action="revoke"),
         cfg,
         lookup=_asking(seen, cert, job, user, user_name, full_key_name(cert["pubkey"], cert["issuer"])),
         now=cert["expiry"] - 5,
@@ -280,7 +280,7 @@ def test_revoke_during_grace_reads_the_expired_name(tmp_path):
     seen = []
     expired = expired_key_name(cert["pubkey"], cert["issuer"])
     result = revoke_cert(
-        _request(user, user_name, cert),
+        _request(user, user_name, cert, action="revoke"),
         cfg,
         lookup=_asking(seen, cert, job, user, user_name, expired),
         now=cert["expiry"] + 1,
@@ -377,7 +377,12 @@ def test_a_cert_from_somewhere_else_is_refused(tmp_path):
         raise NameDoesNotExist(403, "parent_ds_missing", "no txt")
 
     with pytest.raises(IssueError) as caught:
-        refresh_cert(proof(user, user_name, "signed.example", {"cert": foreign}, _NOW), cfg, now=_NOW, lookup=lookup)
+        refresh_cert(
+            proof(user, user_name, "signed.example", {"cert": foreign}, _NOW, action="refresh"),
+            cfg,
+            now=_NOW,
+            lookup=lookup,
+        )
     assert caught.value.status == 400
     assert caught.value.error == "not_our_cert"
     assert all(name != "other.example" for name, _rrtype in seen)
@@ -387,10 +392,7 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     cfg = settings(tmp_path)
     issued_at = 4_000_000_000 - 10_000
     cert, job = issued(
-        {
-            "api": "shop",
-            "payload": claim(now=issued_at, until=4_000_000_000)
-        },
+        {"payload": claim(now=issued_at, until=4_000_000_000)},
         cfg,
         now=issued_at,
         lookup=signed_ds,
@@ -429,8 +431,8 @@ def test_refresh_http_is_not_a_redirect(tmp_path):
     assert slash.status_code == 400
 
 
-def _request(user, user_name, cert, lifetime=None, now=_NOW):
-    payload = {"cert": cert}
+def _request(user, user_name, cert, lifetime=None, now=_NOW, action="refresh"):
+    payload = {"action": action, "cert": cert}
     if lifetime is not None:
         payload["lifetime"] = lifetime
     domain = cert["payload"].get("domain", "signed.example")

@@ -66,15 +66,28 @@ def issued(body, settings, now=None, lookup=None):
     return issue_cert(prepared, settings, now=now, lookup=lookup)
 
 
-def proof(private, pubkey: str, issuer: str, payload: dict, now: int, window: int = 3600) -> dict:
-    """A phone Signed Object. ``issuer`` is the domain the key is published under."""
+def proof(private,
+          pubkey: str,
+          issuer: str,
+          payload: dict,
+          now: int,
+          window: int = 3600,
+          *,
+          action: str | None = None) -> dict:
+    """A phone Signed Object. ``issuer`` is the domain the key is published under.
 
+    ``action``, when set, is written into ``payload`` before signing.
+    """
+
+    signed_payload = dict(payload)
+    if action is not None:
+        signed_payload["action"] = action
     body = {
         "pubkey": pubkey,
         "issuer": issuer,
         "start": now,
         "expiry": now + window,
-        "payload": payload,
+        "payload": signed_payload,
     }
     alg = algorithm_of(private)
     if alg is None:
