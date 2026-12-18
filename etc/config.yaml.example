@@ -7,7 +7,7 @@
 # nameservers when the zone does not exist yet, or a bad value, is
 # logged to syslog and start-up stops.
 issuer: example.com
-# Host names outside this zone. The first is the SOA primary nameserver.
+# Host names outside this zone. Lower case only. The first is the SOA primary nameserver.
 # One NS record is written at the apex for each name. No glue is written.
 # A trailing dot is the same name without the dot.
 nameservers:

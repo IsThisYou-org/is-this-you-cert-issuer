@@ -345,7 +345,7 @@ The file is `/opt/data/etc/config.yaml`. `issuer` is required. `nameservers` is 
 | `api` | `api` | Host written into the cert for refresh and revoke. A label with no dot means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped. A trailing `.<issuer>` is stripped when that leaves a single label. The stored value is that label or the dotted host. An invalid value, including one that ends with a dot, stops start-up (`bad_api`). The message says `api` is not a valid host name. A value that is not a string says `api` must be a string. |
 | `alg` | `ES256` | Algorithm for a cert key this server creates. `ES256` or `ES384`, the same strings as a pubkey TXT. One value for the whole server. Ack, refresh, and holder revoke accept either algorithm from the key's TXT. `POST /v1/sign` does not take this field. |
 | `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
-| `nameservers` | required to create the zone | Host names outside the zone. When the zone file is created, one NS record is written at the apex for each name, and the SOA primary nameserver is the first name. No address records are written for them. A trailing dot is the same full name without the dot. The zone itself, and any name under the zone, are refused. Once the zone file exists, omitting this key does not stop start-up and does not change that file's NS or SOA records. |
+| `nameservers` | required to create the zone | Host names outside the zone. Lower case only. When the zone file is created, one NS record is written at the apex for each name, and the SOA primary nameserver is the first name. No address records are written for them. A trailing dot is the same full name without the dot. The zone itself, and any name under the zone, are refused. Once the zone file exists, omitting this key does not stop start-up and does not change that file's NS or SOA records. |
 | `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |
 | `max_lifetime` | `7776000` (90 days) | Longest `lifetime`, in seconds. From `min_lifetime` to 366 days. |
 | `cert_default_lifetime` | `7776000` (90 days) | Used when the request omits `lifetime` and `payload.cert` is a non-empty list. Must sit inside `min_lifetime`..`max_lifetime`. |
@@ -359,7 +359,8 @@ A missing or empty `nameservers` stops start-up only when the zone file has to b
 
 * not a list: `nameservers value <value> is not a list of host names`
 * an empty entry: `nameservers has an empty entry`
-* not a host name: `nameservers entry <value> is not a valid host name`, or the host-name reason (`must be lowercase`, `must be a DNS name`, `has an empty or over-long label`, `has a label that starts or ends with a hyphen`, `must be letters, digits, and hyphens`)
+* not a host name: `nameservers entry <value> is not a valid host name`, or the host-name reason (`must be a DNS name`, `has an empty or over-long label`, `has a label that starts or ends with a hyphen`, `must be letters, digits, and hyphens`)
+* lower case only, upper case is not supported: `nameservers entry <name> must be lowercase`
 * the zone itself: `nameservers entry <name> is the zone itself`
 * a name under the zone: `nameservers entry <name> is under the zone`
 * a duplicate, including the same name with and without a trailing dot: `nameservers entry <name> is listed more than once`

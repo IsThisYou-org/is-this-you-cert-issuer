@@ -55,7 +55,7 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `api` | `api`. Host written into the cert for refresh and revoke. A label means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped, and a trailing `.<issuer>` is stripped when that leaves one label. An invalid value stops start-up. |
 | `alg` | `ES256`. `ES256` or `ES384`. The curve for keys this server creates. Verification accepts both. |
 | `server_id` | empty. Relative to `issuer`. Empty means the zone is `issuer`. `iss1` is the zone `iss1.example.com`. |
-| `nameservers` | required to create the zone. Host names outside the zone. The first is the SOA primary nameserver. One NS record is written at the apex for each name. No glue is written. A trailing dot is the same name without the dot. The zone itself, and any name under it, are refused. Once the zone file exists, omitting this key leaves the zone's NS and SOA records unchanged. |
+| `nameservers` | required to create the zone. Host names outside the zone. Lower case only. The first is the SOA primary nameserver. One NS record is written at the apex for each name. No glue is written. A trailing dot is the same name without the dot. The zone itself, and any name under it, are refused. Once the zone file exists, omitting this key leaves the zone's NS and SOA records unchanged. |
 | `min_lifetime` | `60` |
 | `max_lifetime` | `7776000` (90 days) |
 | `cert_default_lifetime` | `7776000` (90 days). Omitted `lifetime` when `payload.cert` is a non-empty list. |
