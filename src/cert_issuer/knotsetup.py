@@ -29,8 +29,20 @@ def write(settings: Settings) -> None:
     settings.zone_dir.mkdir(parents=True, exist_ok=True)
     _write(settings.tsig_path, f"{TSIG_NAME}\n{TSIG_ALGORITHM}\n{secret}\n", 0o440)
     _write(settings.knot_conf, _config(settings, secret), 0o440)
-    if not settings.zone_file.exists():
-        _write(settings.zone_file, zone_file(settings.zone), 0o644)
+    ensure_zone(settings)
+
+
+def ensure_zone(settings: Settings) -> None:
+    """Write the initial zone when the zone file is absent.
+
+    An existing file is not rewritten. Its NS and SOA records stay as
+    they are, including when ``nameservers`` is missing. Creating the
+    file requires ``nameservers``.
+    """
+
+    if settings.zone_file.exists():
+        return
+    _write(settings.zone_file, zone_file(settings.zone, settings.nameservers), 0o644)
 
 
 def _config(settings: Settings, secret: str) -> str:

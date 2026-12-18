@@ -10,6 +10,7 @@ from cert_issuer.config import (
     SOA_REFRESH,
     SOA_RETRY,
     SOA_TTL,
+    ConfigError,
 )
 
 
@@ -25,19 +26,30 @@ def parent_text(hostname: str) -> str:
     return absolute(hostname).parent().to_text()
 
 
-def soa_text(server_id: str, serial: int) -> str:
-    """Presentation form of the zone SOA, without a class or type."""
+def soa_text(server_id: str, serial: int, primary: str | None = None) -> str:
+    """Presentation form of the zone SOA, without a class or type.
 
-    return (f"ns1.{server_id}. hostmaster.{server_id}. {int(serial)} "
+    ``primary`` is the SOA MNAME. The initial zone passes the first
+    configured nameserver. Spool jobs omit it and keep ``ns1.<zone>``.
+    The contact stays ``hostmaster.<zone>``.
+    """
+
+    mname = absolute_text(primary) if primary else f"ns1.{server_id}."
+    return (f"{mname} hostmaster.{server_id}. {int(serial)} "
             f"{SOA_REFRESH} {SOA_RETRY} {SOA_EXPIRE} {SOA_MINIMUM}")
 
 
-def zone_file(server_id: str) -> str:
-    """Initial unsigned zone. Knot bumps the serial on each update."""
+def zone_file(server_id: str, nameservers: tuple[str, ...] | list[str]) -> str:
+    """Initial unsigned zone. Knot bumps the serial on each update.
 
+    One NS record at the apex for each nameserver. The first name is
+    the SOA primary. The names are outside the zone, so there is no glue.
+    """
+
+    if not nameservers:
+        raise ConfigError("nameservers is required to create the zone")
     apex = absolute_text(server_id)
-    ns_name = f"ns1.{server_id}."
-    soa = soa_text(server_id, 1)
-    return (f"{apex} {SOA_TTL} IN SOA {soa}\n"
-            f"{apex} {SOA_TTL} IN NS {ns_name}\n"
-            f"{ns_name} {SOA_TTL} IN A 127.0.0.1\n")
+    lines = [f"{apex} {SOA_TTL} IN SOA {soa_text(server_id, 1, nameservers[0])}"]
+    for name in nameservers:
+        lines.append(f"{apex} {SOA_TTL} IN NS {absolute_text(name)}")
+    return "\n".join(lines) + "\n"

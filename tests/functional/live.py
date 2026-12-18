@@ -47,6 +47,7 @@ NOTIFY_IP = "172.29.40.20"
 ISSUER = "example.com"
 SERVER_ID = "iss1"
 ZONE = f"{SERVER_ID}.{ISSUER}"
+NAMESERVERS = ("ns1.example.net", "ns2.example.net")
 LIFETIME = 25
 # Long enough that the exp- name is still published when the checks start. The default is 30 days.
 GRACE = 120
@@ -66,6 +67,7 @@ def main() -> None:
         public_port, operator_port, dns_port = _ports()
         _wait_health(public_port)
         _wait_health(operator_port)
+        _check_nameservers(dns_port)
         _check_axfr()
         _expect_sign_refused(public_port)
         _expect_bad_domain(operator_port)
@@ -122,6 +124,40 @@ def _run() -> None:
         IMAGE,
     ]
     subprocess.run(command, check=True)
+
+
+def _check_nameservers(port: int) -> None:
+    """The created zone publishes the configured NS set and no in-zone glue."""
+
+    soa = _answers(port, ZONE, dns.rdatatype.SOA)
+    if len(soa) != 1:
+        raise SystemExit(f"SOA count was {len(soa)}")
+    mname = soa[0].mname.to_text().rstrip(".")
+    if mname != NAMESERVERS[0]:
+        raise SystemExit(f"SOA primary nameserver was {mname}")
+    contact = soa[0].rname.to_text().rstrip(".")
+    if contact != f"hostmaster.{ZONE}":
+        raise SystemExit(f"SOA contact was {contact}")
+    found = sorted(item.target.to_text().rstrip(".") for item in _answers(port, ZONE, dns.rdatatype.NS))
+    if found != sorted(NAMESERVERS):
+        raise SystemExit(f"NS records were {found}")
+    glue = f"ns1.{ZONE}"
+    if not _nxdomain(port, glue):
+        raise SystemExit(f"{glue} was published")
+
+
+def _answers(port: int, owner: str, rdtype):
+    query = dns.message.make_query(owner, rdtype)
+    response = dns.query.udp(query, "127.0.0.1", port=port, timeout=2)
+    if response.rcode() != dns.rcode.NOERROR:
+        raise RuntimeError(dns.rcode.to_text(response.rcode()))
+    found = []
+    for rrset in response.answer:
+        if rrset.rdtype == rdtype:
+            found.extend(rrset)
+    if not found:
+        raise RuntimeError(f"no {dns.rdatatype.to_text(rdtype)} for {owner}")
+    return found
 
 
 def _check_axfr() -> None:
@@ -421,6 +457,8 @@ def _data_dir() -> Path:
             f"issuer: {ISSUER}",
             f"server_id: {SERVER_ID}",
             "api: https://shop.example.com",
+            "nameservers:",
+            *(f"  - {name}" for name in NAMESERVERS),
             "min_lifetime: 1",
             f"refresh_grace: {GRACE}",
             "notify:",

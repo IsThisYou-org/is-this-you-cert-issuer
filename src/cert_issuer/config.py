@@ -3,7 +3,10 @@
 Values come from ``/opt/data/etc/config.yaml``. A missing file is an
 empty mapping. Every key has a built-in default except ``issuer``,
 which names the zone and has no safe stand-in. A missing ``issuer``
-is a start-up error. Ports and the TXT TTL are fixed in code.
+is a start-up error. ``nameservers`` lists host names outside the
+zone. Creating the zone requires it. Once the zone file exists it
+may be omitted, and the zone's NS and SOA records are left as they
+are. Ports and the TXT TTL are fixed in code.
 ``alg`` selects ES256 or ES384. The built-in default is ES256.
 ``api`` is the cert endpoint for refresh and revoke. It is not taken
 from the client's request. A missing ``api`` is the label ``api``.
@@ -21,6 +24,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+import dns.name
 import yaml
 
 from cert_issuer.record import ALGORITHMS, DEFAULT_ALG
@@ -82,6 +86,7 @@ _CONFIG_KEYS = frozenset({
     "doh_api",
     "alg",
     "api",
+    "nameservers",
 })
 
 
@@ -115,6 +120,8 @@ class Settings:
     alg: str = DEFAULT_ALG
     # Stored form: one label, or a dotted host. Not a URL.
     api: str = DEFAULT_API
+    # Host names outside the zone. Used when the zone file is created.
+    nameservers: tuple[str, ...] = ()
 
     @property
     def zone(self) -> str:
@@ -152,6 +159,7 @@ class Settings:
         grace = _whole(raw, "refresh_grace", DEFAULT_REFRESH_GRACE)
         if grace < 0 or grace > LIFETIME_CEILING:
             raise ConfigError(f"refresh_grace must be from 0 to {LIFETIME_CEILING} seconds")
+        zone = issuer if server_id == "" else f"{server_id}.{issuer}"
         return cls(
             issuer=issuer,
             server_id=server_id,
@@ -165,6 +173,7 @@ class Settings:
             refresh_grace=grace,
             alg=_alg(raw),
             api=_config_api(raw, issuer),
+            nameservers=_nameservers(raw, zone),
         )
 
 
@@ -336,6 +345,70 @@ def _address_list(raw: dict, name: str, parse) -> tuple:
             found.extend(parse(item))
         return tuple(found)
     raise ConfigError(f"{name} must be a list of addresses")
+
+
+def _nameservers(raw: dict, zone: str) -> tuple[str, ...]:
+    """Host names written when the zone file is created.
+
+    Missing, null, or an empty list is an empty tuple. That is allowed
+    until the zone file has to be created. A present value is checked
+    here, so a bad name stops start-up even when the zone file exists.
+    One trailing dot is not a marker: the name is the same without it.
+    """
+
+    if "nameservers" not in raw or raw["nameservers"] is None:
+        return ()
+    value = raw["nameservers"]
+    if not isinstance(value, list):
+        shown = _without_trailing_dots(value)
+        if shown == "":
+            raise ConfigError("nameservers value is not a list of host names")
+        raise ConfigError(f"nameservers value {shown} is not a list of host names")
+    found: list[str] = []
+    for item in value:
+        name = _nameserver_name(item)
+        _nameserver_outside_zone(name, zone)
+        if name in found:
+            raise ConfigError(f"nameservers entry {name} is listed more than once")
+        found.append(name)
+    return tuple(found)
+
+
+def _nameserver_name(value: object) -> str:
+    """One nameserver. A single trailing dot is dropped."""
+
+    if value is None:
+        raise ConfigError("nameservers has an empty entry")
+    if not isinstance(value, str):
+        raise ConfigError(f"nameservers entry {value!r} is not a valid host name")
+    text = value.strip()
+    if text == "" or text.strip(".") == "":
+        raise ConfigError("nameservers has an empty entry")
+    if text.endswith("."):
+        text = text[:-1]
+    if text.endswith("."):
+        shown = text.rstrip(".")
+        raise ConfigError(f"nameservers entry {shown} is not a valid host name")
+    return _hostname(text, f"nameservers entry {text}")
+
+
+def _nameserver_outside_zone(name: str, zone: str) -> None:
+    """Refuse the zone itself and any name under it. Glue is not written."""
+
+    host = dns.name.from_text(name, origin=dns.name.root)
+    apex = dns.name.from_text(zone, origin=dns.name.root)
+    if host == apex:
+        raise ConfigError(f"nameservers entry {name} is the zone itself")
+    if host.is_subdomain(apex):
+        raise ConfigError(f"nameservers entry {name} is under the zone")
+
+
+def _without_trailing_dots(value: object) -> str:
+    """Display form of a bad value. Trailing dots are not shown."""
+
+    if isinstance(value, str):
+        return value.strip().rstrip(".")
+    return repr(value)
 
 
 def _hostname(value: str, what: str) -> str:
