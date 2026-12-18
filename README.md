@@ -64,7 +64,7 @@ Fields inside `payload`:
 `cert`, `permit`, and `show_on` must be JSON lists of strings. A bare string is HTTP 400 `not_a_list`. An entry that is not a domain name, and not `*.` followed by a domain name, is HTTP 400. The message names the field and the entry, and says what is wrong with it. A trailing dot is rejected and is not treated as a relative or absolute marker. `req` belongs on a challenge, not a cert. A payload that carries `req` is HTTP 400.
 
 ```json
-{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"],"color":"#336699","label":"Age"}}
+{"lifetime":3600,"payload":{"domain":"alice.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"],"color":"#336699","label":"Age"}}
 ```
 
 In this age example, `show_on` is absent, so any site may show the cert. `permit` names the hosts a challenge may put in `payload.reply`.
@@ -142,7 +142,7 @@ The app posts a Signed Object. Refresh and holder revoke use the same object. Th
 | `sig` | yes | Standard base64 of raw `r \|\| s` over the JCS of this object with `sig` left out. |
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700000000,"expiry":1700003600,"payload":{"action":"ack","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700000000,"expiry":1700003600,"payload":{"action":"ack","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"alice.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
 ```
 
 The user's key is a TXT at `pubkey` + `.` + `issuer`. The same walk validates that TXT. There is no `lifetime` on an ack, and no request id. Clients must not follow a redirect. This service does not send one.
@@ -164,7 +164,7 @@ Clients must not follow an HTTP redirect. A redirect is a failed refresh. This s
 The body is the same Signed Object as ack. `payload.action` is `refresh`, and it is signed. A missing or different value is HTTP 400 `bad_action`. `payload.cert` is the old signed cert. `payload.lifetime` is optional, the same min and max as issue, and omitted means the configured default. The issuer generates the new cert key. The request has no `key`.
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"refresh","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"refresh","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"alice.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"},"lifetime":3600},"sig":"<request sig>"}
 ```
 
 There is no `reqid`. The cert's `pubkey` names it.
@@ -201,7 +201,7 @@ A verifier MUST check `expiry` and MUST NOT treat a published key as proof the c
 The body is the same Signed Object as ack, signed with the holder's key. `payload.action` is `revoke`, and it is signed. A missing or different value is HTTP 400 `bad_action`. `payload` holds `action` and `cert`, the full cert. There is no `key` and no `lifetime`.
 
 ```json
-{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"revoke","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
+{"pubkey":"<4x8>","issuer":"shop.example","start":1700003600,"expiry":1700007200,"payload":{"action":"revoke","cert":{"pubkey":"<4x8>.iss1","issuer":"example.com","api":"api","start":1700000000,"expiry":1700086400,"payload":{"domain":"alice.example","until":1893456000,"cert":["age_18-20"]},"sig":"<cert sig>"}},"sig":"<request sig>"}
 ```
 
 There is no request id. The checks are the ones refresh uses for the old cert and the user key, including which DNS name is read. No new cert is issued. On success the answer is HTTP 200, `{"pubkey": "<the cert pubkey>"}`, and the de-spooler deletes the live name and the `exp-` name immediately. A pending unpublished cert is removed after the same signature check. If the name for this moment is already gone, and the cert is not pending, the error is `cert_key_invalid`.
@@ -324,7 +324,7 @@ Put `issuer`, `nameservers`, and `server_id` in `/opt/data/etc/config.yaml` on t
 ```
 curl -s -X POST http://127.0.0.1:8081/v1/sign \
   -H 'content-type: application/json' \
-  -d '{"lifetime":3600,"payload":{"domain":"shop.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"]}}'
+  -d '{"lifetime":3600,"payload":{"domain":"alice.example","until":1893456000,"cert":["age_18-20"],"permit":["shop.example","*.shop.example"]}}'
 ```
 
 Then:
