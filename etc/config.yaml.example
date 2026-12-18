@@ -1,8 +1,18 @@
 # Copy to /opt/data/etc/config.yaml.
-# issuer is required. Replace example.com with the domain this server
-# controls. Every other key may be left out; the built-in default is used.
-# A missing issuer, or a bad value, is logged to syslog and start-up stops.
+# issuer is required. nameservers is required when the zone file is
+# created. After that file exists, nameservers may be removed and the
+# zone's NS and SOA records are left as they are. Replace example.com
+# with the domain this server controls. Every other key may be left
+# out; the built-in default is used. A missing issuer, missing
+# nameservers when the zone does not exist yet, or a bad value, is
+# logged to syslog and start-up stops.
 issuer: example.com
+# Host names outside this zone. Lower case only. The first is the SOA primary nameserver.
+# One NS record is written at the apex for each name. No glue is written.
+# A trailing dot is the same name without the dot.
+nameservers:
+  - ns1.example.net
+  - ns2.example.net
 # alg: ES256
 # Cert api. A label under issuer, or a dotted host. https:// is stripped.
 # A trailing .<issuer> that leaves one label is stripped. Default: api.

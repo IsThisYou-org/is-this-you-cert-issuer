@@ -317,7 +317,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
 
 8080 is the public port. The `127.0.0.1:8081:8081` mapping stays on this host so an operator can sign and revoke. Do not publish 8081. The TLS shedder and the host firewall must not expose it.
 
-Put `issuer` and `server_id` in `/opt/data/etc/config.yaml` on that volume. `etc/config.yaml.example` lists every key.
+Put `issuer`, `nameservers`, and `server_id` in `/opt/data/etc/config.yaml` on that volume before the first start. `nameservers` is required when the zone file is created. `etc/config.yaml.example` lists every key.
 
 `./dkmk` writes `build.txt` (`date +%Y%m%d.%H%M`) and builds the image. `build.txt` is not committed.
 
@@ -337,7 +337,7 @@ You should see `"ES256"` and the base64 key. With `alg: ES384` in the config, th
 
 ## Config
 
-The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key has a built-in default, so a file that only sets `issuer` is enough. A missing file fails start-up because `issuer` is absent. Bad YAML, a value that is not a mapping, an unknown key, a wrong type, a missing `issuer`, an invalid `api`, or a value outside its range is logged to syslog and that process sleeps instead of restarting. `etc/config.yaml.example` is the same list.
+The file is `/opt/data/etc/config.yaml`. `issuer` is required. `nameservers` is required when the zone file does not exist yet, because that is when the zone is created. Every other key has a built-in default. A missing file fails start-up because `issuer` is absent. Bad YAML, a value that is not a mapping, an unknown key, a wrong type, a missing `issuer`, a missing or empty `nameservers` when the zone file has to be created, an invalid `api`, an invalid `nameservers` value, or a value outside its range is logged to syslog and that process sleeps instead of restarting. `etc/config.yaml.example` is the same list.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -345,6 +345,7 @@ The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key h
 | `api` | `api` | Host written into the cert for refresh and revoke. A label with no dot means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped. A trailing `.<issuer>` is stripped when that leaves a single label. The stored value is that label or the dotted host. An invalid value, including one that ends with a dot, stops start-up (`bad_api`). The message says `api` is not a valid host name. A value that is not a string says `api` must be a string. |
 | `alg` | `ES256` | Algorithm for a cert key this server creates. `ES256` or `ES384`, the same strings as a pubkey TXT. One value for the whole server. Ack, refresh, and holder revoke accept either algorithm from the key's TXT. `POST /v1/sign` does not take this field. |
 | `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
+| `nameservers` | required to create the zone | Host names outside the zone. Lower case only. When the zone file is created, one NS record is written at the apex for each name, and the SOA primary nameserver is the first name. No address records are written for them. A trailing dot is the same full name without the dot. The zone itself, and any name under the zone, are refused. Once the zone file exists, omitting this key does not stop start-up and does not change that file's NS or SOA records. |
 | `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |
 | `max_lifetime` | `7776000` (90 days) | Longest `lifetime`, in seconds. From `min_lifetime` to 366 days. |
 | `cert_default_lifetime` | `7776000` (90 days) | Used when the request omits `lifetime` and `payload.cert` is a non-empty list. Must sit inside `min_lifetime`..`max_lifetime`. |
@@ -353,6 +354,16 @@ The file is `/opt/data/etc/config.yaml`. `issuer` is required. Every other key h
 | `notify` | unset | Secondaries to notify on each change. A list of addresses, or one string. Each one may also AXFR/IXFR. `ip`, `ipv4:port`, `[ipv6]:port`, or `ipv6.port`. |
 | `allow_transfer` | unset | Extra IPs or prefixes that may AXFR/IXFR and are not notified. A list, or one string. |
 | `doh_api` | `https://api.isthisyou.org` | Base URL of the JSON DoH API. DS and key lookups are `{doh_api}?name=&type=&do=1`. |
+
+A missing or empty `nameservers` stops start-up only when the zone file has to be created. The message is `nameservers is required to create the zone`. Any other bad `nameservers` value stops start-up whether or not the zone file exists. The message names `nameservers` and the bad value, and it does not show a trailing dot:
+
+* not a list: `nameservers value <value> is not a list of host names`
+* an empty entry: `nameservers has an empty entry`
+* not a host name: `nameservers entry <value> is not a valid host name`, or the host-name reason (`must be a DNS name`, `has an empty or over-long label`, `has a label that starts or ends with a hyphen`, `must be letters, digits, and hyphens`)
+* lower case only, upper case is not supported: `nameservers entry <name> must be lowercase`
+* the zone itself: `nameservers entry <name> is the zone itself`
+* a name under the zone: `nameservers entry <name> is under the zone`
+* a duplicate, including the same name with and without a trailing dot: `nameservers entry <name> is listed more than once`
 
 A string for `notify` or `allow_transfer` separates items with commas or spaces. If both are unset, Knot allows no transfers. On a Docker host the AXFR request comes from the host's default IP, while the NOTIFY must go to the container's address.
 
@@ -376,9 +387,9 @@ These are fixed in code:
 * JSON DoH timeout 10 seconds
 * Refresh path `/v1/refresh`, and no HTTP redirect on that path
 
-Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`.
+Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`. Set `nameservers` to host names outside that zone before the first start.
 
-Changing `server_id` or `issuer` after the first start needs an empty data volume. The zone file is named from them, and it is kept.
+Changing `server_id` or `issuer` after the first start needs an empty data volume. The zone file is named from them, and it is kept. The NS records and the SOA primary nameserver are written only when that file is created. A later edit to `nameservers` does not change them.
 
 ## Inside the container
 
@@ -413,7 +424,7 @@ Fields: `apex`, `serial`, `expires_at`, `parent_zone`, `soa`, `soa_ttl`, `docume
 
 dns-host uses one file as a whole zone. This issuer puts only the new TXT in `document`. `expires_at` is when the name is finally deleted: `expiry` plus `refresh_grace`. `document.rename_at` is the cert `expiry`, when one update deletes the live name and adds the `exp-` name. That update removes `rename_at`. Revoke sets `expires_at` to 0.
 
-SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30.
+SOA timers are fixed in code: refresh 900, retry 300, expire 259200 (3 days), minimum 30. When the zone file is created, the SOA primary nameserver is the first `nameservers` name and the contact is `hostmaster` at the zone.
 
 ## Image
 

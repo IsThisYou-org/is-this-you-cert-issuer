@@ -15,7 +15,7 @@ docker run --read-only --shm-size=64m --cap-add NET_BIND_SERVICE \
   is-this-you-cert-issuer
 ```
 
-Write `/opt/data/etc/config.yaml` on that volume before the first start. `issuer` is required. `etc/config.yaml.example` lists the other keys, all of which have defaults.
+Write `/opt/data/etc/config.yaml` on that volume before the first start. `issuer` is required. `nameservers` is required when the zone file is created. `etc/config.yaml.example` lists every key.
 
 The public port is 8080. Put TLS in front of that port. The protected port is 8081, fixed in code, not a config key. It serves `POST /v1/sign` and operator `POST /v1/revoke`. Do not publish 8081. The TLS shedder and the host firewall must not expose it. The loopback mapping above is only so an operator on this host can reach it.
 
@@ -47,7 +47,7 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 
 ## Config
 
-`/opt/data/etc/config.yaml`. `issuer` is required. Every other key uses its default when omitted. A missing `issuer` or a bad file is logged to syslog and start-up stops.
+`/opt/data/etc/config.yaml`. `issuer` is required. `nameservers` is required when the zone file is created, and may be omitted once that file exists. The zone's NS and SOA records are then left as they are. Every other key uses its default when omitted. A missing `issuer`, a missing `nameservers` when the zone file has to be created, or a bad file is logged to syslog and start-up stops.
 
 | Key | Default |
 | --- | --- |
@@ -55,6 +55,7 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `api` | `api`. Host written into the cert for refresh and revoke. A label means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped, and a trailing `.<issuer>` is stripped when that leaves one label. An invalid value stops start-up. |
 | `alg` | `ES256`. `ES256` or `ES384`. The curve for keys this server creates. Verification accepts both. |
 | `server_id` | empty. Relative to `issuer`. Empty means the zone is `issuer`. `iss1` is the zone `iss1.example.com`. |
+| `nameservers` | required to create the zone. Host names outside the zone. Lower case only. The first is the SOA primary nameserver. One NS record is written at the apex for each name. No glue is written. A trailing dot is the same name without the dot. The zone itself, and any name under it, are refused. Once the zone file exists, omitting this key leaves the zone's NS and SOA records unchanged. |
 | `min_lifetime` | `60` |
 | `max_lifetime` | `7776000` (90 days) |
 | `cert_default_lifetime` | `7776000` (90 days). Omitted `lifetime` when `payload.cert` is a non-empty list. |
