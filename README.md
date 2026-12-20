@@ -55,8 +55,8 @@ Fields inside `payload`:
 | --- | --- | --- |
 | `domain` | when `cert` is a non-empty list | Domain the cert is issued to. ASCII punycode. See above. Optional when `cert` is absent or empty. When it is present it is checked the same way. |
 | `until` | when `cert` is a non-empty list | Contract end, Unix seconds. Must be after `start`. Optional when `cert` is absent or empty. |
-| `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
-| `permit` | no | Hosts a challenge may name in `payload.reply`, a JSON list of strings. Only when `cert` is a non-empty list. Otherwise HTTP 400 `permit_without_certs`. Absent means issuer-only. Each entry is a domain name, or `*.` followed by a domain name. |
+| `cert` | no | Types the cert authorises, a JSON list of strings. An age cert uses a band: `age_13-15`, `age_16-17`, `age_18-20`, `age_21+`. The name is `age_<min>-<max>` or `age_<min>+`. `login` and `2fa` are also type names. Absent or empty means this is not a cert: `until` is optional and the default lifetime is one hour. |
+| `permit` | when `cert` includes `login` or `2fa` | Hosts a challenge may name in `payload.reply`, a JSON list of strings. Only when `cert` is a non-empty list. Otherwise HTTP 400 `permit_without_certs`. When `cert` includes `login` or `2fa`, `permit` is required and must be non-empty. A missing list is HTTP 400 `missing_permit`. An empty list is HTTP 400 `bad_request`. For other cert types, absent means issuer-only. Each entry is a domain name, or `*.` followed by a domain name. |
 | `show_on` | no | Hosts that may show the cert, the same kind of list. Only when `cert` is a non-empty list. Otherwise HTTP 400 `show_on_without_certs`. Absent means any site. |
 | `color` | no | Display only. When present it must be `#RRGGBB`. Anything else is HTTP 400. The value is copied unchanged. |
 | `label` | no | Display only. Copied unchanged. |
@@ -100,6 +100,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `lifetime_out_of_range` | `lifetime` is not a whole number of seconds inside min..max. |
 | 400 | `missing_domain` | `payload.cert` is a non-empty list and `payload.domain` is absent. |
 | 400 | `missing_until` | `payload.cert` is a non-empty list and `payload.until` is absent. |
+| 400 | `missing_permit` | `payload.cert` includes `login` or `2fa` and `payload.permit` is absent. |
 | 400 | `bad_domain` | `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form. |
 | 400 | `domain_not_signed` | The chain proves there is no DS, or the name does not exist. |
 | 400 | `dnssec_bogus` | A DNSSEC signature on the chain did not validate. |
@@ -116,7 +117,7 @@ JSON: `{"error": "...", "message": "..."}`
 | 400 | `bad_signature` | The ack, refresh, or revoke signature does not verify under the key. |
 | 400 | `ack_unknown` | The ack names a key id this server did not issue, or the pending entry has already been dropped. |
 | 400 | `ack_late` | The ack arrived more than an hour after issue. The pending entry is dropped and the key is not published. |
-| 400 | `bad_request` | The body is empty, is not JSON, or is not a JSON object. An unknown field, including `api` on sign. `payload.req`. `payload.color` not `#RRGGBB`. A `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name. `payload.until` or operator `expiry` not a whole number. The `Content-Type` header must be `application/json`. |
+| 400 | `bad_request` | The body is empty, is not JSON, or is not a JSON object. An unknown field, including `api` on sign. `payload.req`. `payload.color` not `#RRGGBB`. A `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name. `payload.permit` is empty when `payload.cert` includes `login` or `2fa`. `payload.until` or operator `expiry` not a whole number. The `Content-Type` header must be `application/json`. |
 | 404 | `not_found` | `POST /v1/sign` on the public port, or `POST /v1/refresh` or `POST /v1/ack` on the protected port. |
 | 403 | `domain_reregistered` | On refresh, RDAP says `payload.domain` was registered after the cert's `start`. |
 | 413 | `payload_too_large` | Body bigger than 8192 bytes. |

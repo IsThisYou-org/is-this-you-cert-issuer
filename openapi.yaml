@@ -774,11 +774,15 @@ components:
         `until` is optional and an omitted `lifetime` is one hour.
         An age cert uses `age_<min>-<max>` or `age_<min>+`,
         for example `age_18-20` or `age_21+`.
+        `login` and `2fa` are also type names.
         `permit` lists hosts a challenge may name in `payload.reply`.
         It is only allowed when `cert` is a non-empty list. Otherwise the
         error is `permit_without_certs`. It must be a list of strings when
         present. The signed payload keeps the list as sent.
-        Absent `permit` means issuer-only.
+        When `cert` includes `login` or `2fa`, `permit` is required and
+        must be non-empty. A missing list is `missing_permit`. An empty
+        list is `bad_request`. For other cert types, absent `permit`
+        means issuer-only.
         `show_on` lists hosts that may show the cert, with the same entry
         rules. It is only allowed when `cert` is a non-empty list.
         Otherwise the error is `show_on_without_certs`. Absent `show_on`
@@ -816,6 +820,7 @@ components:
             Types the cert authorises. A JSON list of strings, never a bare string.
             A non-empty list requires `until`. An empty list is not a cert.
             Age bands are `age_13-15`, `age_16-17`, `age_18-20`, and `age_21+`.
+            `login` and `2fa` are also type names.
           examples: [["age_18-20"]]
         permit:
           type: array
@@ -823,7 +828,9 @@ components:
             type: string
           description: |
             Hosts a challenge may name in `payload.reply`. Only when `cert` is a non-empty list.
-            Absent means issuer-only.
+            Required and non-empty when `cert` includes `login` or `2fa`.
+            A missing list is `missing_permit`. An empty list is `bad_request`.
+            For other cert types, absent means issuer-only.
             Each entry is a domain name, or `*.` followed by a domain name.
             `ebay.com` matches only that host. `*.ebay.com` matches
             `www.ebay.com` and `abc.xyz.ebay.com`, and not `ebay.com` or `someebay.com`.
@@ -964,6 +971,7 @@ components:
             `lifetime_out_of_range` when `lifetime` is outside `min_lifetime`..`max_lifetime`.
             `missing_domain` when `payload.cert` is a non-empty list and `payload.domain` is absent.
             `missing_until` when `payload.cert` is a non-empty list and `payload.until` is absent.
+            `missing_permit` when `payload.cert` includes `login` or `2fa` and `payload.permit` is absent.
             `bad_domain` when `payload.domain` is not ASCII punycode, does not decode, or is not in canonical form.
             `domain_not_signed` when the chain proves there is no DS, or the name does not exist.
             `dnssec_bogus` when a DNSSEC signature on the chain did not validate.
@@ -981,7 +989,7 @@ components:
             `not_found` when a route is requested on the wrong port (HTTP 404).
             `lookup_unavailable` when the DNSSEC lookup did not complete (HTTP 503).
             `domain_reregistered` when a refresh finds an RDAP registration date later than the cert `start` (HTTP 403).
-            `bad_request` for other refusals, including a body that is not a JSON object, an unknown field such as `api` on sign, `payload.req`, a `color` that is not `#RRGGBB`, and a `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name.
+            `bad_request` for other refusals, including a body that is not a JSON object, an unknown field such as `api` on sign, `payload.req`, a `color` that is not `#RRGGBB`, a `permit` or `show_on` entry that is not a domain name or `*.` followed by a domain name, and an empty `permit` when `cert` includes `login` or `2fa`.
             `payload_too_large` when the body exceeds 8192 bytes.
           examples: ["missing_domain"]
         message:
