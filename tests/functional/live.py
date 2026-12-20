@@ -71,6 +71,7 @@ def main() -> None:
         _check_axfr()
         _expect_sign_refused(public_port)
         _expect_bad_domain(operator_port)
+        _expect_login_needs_permit(operator_port)
         _expect_error(operator_port, UNSIGNED, "domain_not_signed")
         _expect_client_api_rejected(operator_port)
         signed_certs = []
@@ -508,6 +509,55 @@ def _expect_bad_domain(port: int) -> None:
             raise SystemExit(f"bad domain {domain} was not refused: {status} {body!r}")
         if needle not in body.get("message", ""):
             raise SystemExit(f"bad domain message for {domain} was {body!r}")
+
+
+def _expect_login_needs_permit(port: int) -> None:
+    for kind in ("login", "2fa"):
+        status, body = _issuer_post(
+            f"http://127.0.0.1:{port}/v1/sign",
+            {"payload": {
+                "domain": DOMAIN,
+                "until": UNTIL,
+                "cert": [kind]
+            }},
+            10,
+        )
+        if status != 400 or not isinstance(body, dict) or body.get("error") != "missing_permit":
+            raise SystemExit(f"{kind} without permit was not refused: {status} {body!r}")
+        if "permit" not in body.get("message", ""):
+            raise SystemExit(f"{kind} without permit message was {body!r}")
+
+        status, body = _issuer_post(
+            f"http://127.0.0.1:{port}/v1/sign",
+            {"payload": {
+                "domain": DOMAIN,
+                "until": UNTIL,
+                "cert": [kind],
+                "permit": []
+            }},
+            10,
+        )
+        if status != 400 or not isinstance(body, dict) or body.get("error") != "bad_request":
+            raise SystemExit(f"{kind} with empty permit was not refused: {status} {body!r}")
+        if "permit" not in body.get("message", ""):
+            raise SystemExit(f"{kind} with empty permit message was {body!r}")
+
+        status, body = _issuer_post(
+            f"http://127.0.0.1:{port}/v1/sign",
+            {
+                "payload": {
+                    "domain": DOMAIN,
+                    "until": UNTIL,
+                    "cert": [kind],
+                    "permit": ["example.com", "*.example.com"]
+                }
+            },
+            140,
+        )
+        if status != 201 or not isinstance(body, dict) or body.get("payload", {}).get("cert") != [kind]:
+            raise SystemExit(f"{kind} with permit was not issued: {status} {body!r}\n{_logs()}")
+        if body["payload"].get("permit") != ["example.com", "*.example.com"]:
+            raise SystemExit(f"{kind} permit was not copied: {body!r}")
 
 
 def _expect_error(port: int, domain: str, error: str) -> None:

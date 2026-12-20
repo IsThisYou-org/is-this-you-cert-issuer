@@ -111,6 +111,31 @@ def test_missing_payload_fields(tmp_path):
     assert refused.status_code == 400
     assert refused.get_json()["error"] == "bad_request"
 
+    for kind in ("login", "2fa"):
+        missing = _claim(cert=[kind])
+        del missing["permit"]
+        response = client.post("/v1/sign", json={"payload": missing})
+        assert response.status_code == 400
+        body = response.get_json()
+        assert body["error"] == "missing_permit"
+        assert "permit" in body["message"]
+
+        empty = client.post("/v1/sign", json={"payload": _claim(cert=[kind], permit=[])})
+        assert empty.status_code == 400
+        empty_body = empty.get_json()
+        assert empty_body["error"] == "bad_request"
+        assert "permit" in empty_body["message"]
+
+        accepted = client.post("/v1/sign", json={"payload": _claim(cert=[kind], permit=["shop.example"])})
+        assert accepted.status_code == 201
+        assert accepted.get_json()["payload"]["permit"] == ["shop.example"]
+
+    age = _claim(cert=["age_18-20"])
+    del age["permit"]
+    still = client.post("/v1/sign", json={"payload": age})
+    assert still.status_code == 201
+    assert "permit" not in still.get_json()["payload"]
+
 
 def test_domain_not_signed_and_lookup_failure(tmp_path):
 

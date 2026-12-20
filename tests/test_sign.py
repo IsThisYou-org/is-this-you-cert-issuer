@@ -152,6 +152,43 @@ def test_permit_requires_a_cert_list(tmp_path):
         assert caught.value.error == "permit_without_certs"
 
 
+def test_login_and_2fa_require_a_non_empty_permit(tmp_path):
+    message = "payload.permit is required and must be non-empty when payload.cert includes login or 2fa"
+    for kind in ("login", "2fa"):
+        missing = claim(now=_NOW, cert=[kind])
+        del missing["permit"]
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": missing})
+        assert caught.value.status == 400
+        assert caught.value.error == "missing_permit"
+        assert "permit" in caught.value.message
+        assert caught.value.message == message
+
+        with pytest.raises(IssueError) as caught:
+            _issue(tmp_path, {"payload": claim(now=_NOW, cert=[kind], permit=[])})
+        assert caught.value.status == 400
+        assert caught.value.error == "bad_request"
+        assert "permit" in caught.value.message
+        assert caught.value.message == message
+
+        issued_cert, _job = _issue(
+            tmp_path,
+            {"payload": claim(now=_NOW, cert=[kind], permit=["shop.example", "*.shop.example"])},
+        )
+        assert issued_cert["payload"]["cert"] == [kind]
+        assert issued_cert["payload"]["permit"] == ["shop.example", "*.shop.example"]
+
+    mixed, _job = _issue(tmp_path, {"payload": claim(now=_NOW, cert=["age_18-20", "login"], permit=["shop.example"])})
+    assert mixed["payload"]["cert"] == ["age_18-20", "login"]
+    assert mixed["payload"]["permit"] == ["shop.example"]
+
+    age = claim(now=_NOW, cert=["age_18-20"])
+    del age["permit"]
+    plain, _job = _issue(tmp_path, {"payload": age})
+    assert plain["payload"]["cert"] == ["age_18-20"]
+    assert "permit" not in plain["payload"]
+
+
 def test_list_field_string_is_rejected(tmp_path):
     for supplied in (
         {

@@ -78,6 +78,8 @@ _SIGNED_WINDOW = 3600
 _LIST_FIELDS = ("cert", "permit", "show_on")
 # Host patterns. A bare name or ``*.`` plus a domain name. Not rewritten.
 _HOST_FIELDS = ("permit", "show_on")
+# These cert types need at least one permit host. Age bands do not.
+_PERMIT_REQUIRED_CERTS = frozenset({"login", "2fa"})
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _HTTPS = "https://"
 _REFRESH_PATH = "/v1/refresh"
@@ -749,6 +751,7 @@ def _payload(body: dict, start: int, lookup: Lookup) -> tuple[dict, int | None]:
     _check_host_patterns(copied)
     if cert and "domain" not in copied:
         raise IssueError(400, "missing_domain", "payload.domain is required")
+    _require_permit_for_types(copied)
     if "domain" in copied:
         try:
             check_domain(copied["domain"])
@@ -807,6 +810,19 @@ def _check_color(payload: dict) -> None:
     value = payload["color"]
     if not isinstance(value, str) or _COLOR.fullmatch(value) is None:
         raise IssueError(400, "bad_request", "payload.color must be #RRGGBB")
+
+
+def _require_permit_for_types(payload: dict) -> None:
+    """``login`` and ``2fa`` need a present, non-empty ``permit`` list."""
+
+    certs = payload.get("cert")
+    if not isinstance(certs, list) or not any(item in _PERMIT_REQUIRED_CERTS for item in certs):
+        return
+    message = "payload.permit is required and must be non-empty when payload.cert includes login or 2fa"
+    if "permit" not in payload:
+        raise IssueError(400, "missing_permit", message)
+    if not payload["permit"]:
+        raise IssueError(400, "bad_request", message)
 
 
 def _check_host_patterns(payload: dict) -> None:
