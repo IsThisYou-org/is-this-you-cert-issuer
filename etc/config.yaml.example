@@ -18,6 +18,12 @@ nameservers:
 # A trailing .<issuer> that leaves one label is stripped. Default: api.
 # api: api
 # server_id: iss1
+# Cloud-issuer shard: numbered zone under one issuer label.
+# issuer stays the domain this server controls. The parent label
+# (itykeys) is not itself a zone. Delegate 1.itykeys from that domain.
+# A customer then adds one DNAME, for example
+# itykeys.shop.example DNAME itykeys.example.com
+# server_id: 1.itykeys
 # min_lifetime: 60
 # max_lifetime: 7776000
 # cert_default_lifetime: 7776000
