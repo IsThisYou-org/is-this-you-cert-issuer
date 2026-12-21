@@ -6,6 +6,8 @@ Publishes the public key as a DNS TXT record. Knot serves the zone unsigned. A D
 
 The Key FQDN is `<4x8 key id>` + [`.` + `server_id`] + `.` + `issuer`. Leave out the bracketed part when `server_id` is empty. That is the same as the cert's `pubkey` + `.` + `issuer`. The cert's `pubkey` is `<4x8>[.server_id]`, for example `<4x8>.iss1`.
 
+A multi-tenant cloud issuer gives each customer a per-customer `DNAME` target, for example `itykeys.shop.example DNAME <customer>.cloud-issuer.example`. `<customer>` is a single DNS label derived deterministically from the lowercased customer domain, so every stack agrees on it. Numbered shards sit below that label, such as `1.<customer>.cloud-issuer.example`. `server_id` is then `1.<customer>`. `<customer>` need not be its own zone: delegate each numbered shard from `cloud-issuer.example`, and `<customer>` sits there as an empty non-terminal. The left-hand label `itykeys` identifies the issuer in the customer's zone. A shared target would let one customer's keys validate under another customer's domain. Omitting `<customer>` applies to a single-tenant or self-hosted issuer. Customer registration across shared-nothing stacks is a design note in the README; this image does not implement it yet.
+
 ## Run
 
 ```
@@ -54,7 +56,7 @@ The TXT TTL is 60 seconds when `expiry` minus `start` is under 86400 seconds, an
 | `issuer` | required. The domain this server controls. |
 | `api` | `api`. Host written into the cert for refresh and revoke. A label means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped, and a trailing `.<issuer>` is stripped when that leaves one label. An invalid value stops start-up. |
 | `alg` | `ES256`. `ES256` or `ES384`. The curve for keys this server creates. Verification accepts both. |
-| `server_id` | empty. Relative to `issuer`. Empty means the zone is `issuer`. `iss1` is the zone `iss1.example.com`. |
+| `server_id` | empty. Relative to `issuer`. Empty means the zone is `issuer`. `iss1` is the zone `iss1.example.com`. A multi-tenant cloud-issuer shard uses a numbered name under the customer label, such as `1.<customer>`. |
 | `nameservers` | required to create the zone. Host names outside the zone. Lower case only. The first is the SOA primary nameserver. One NS record is written at the apex for each name. No glue is written. A trailing dot is the same name without the dot. The zone itself, and any name under it, are refused. Once the zone file exists, omitting this key leaves the zone's NS and SOA records unchanged. |
 | `min_lifetime` | `60` |
 | `max_lifetime` | `7776000` (90 days) |

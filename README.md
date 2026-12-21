@@ -305,6 +305,65 @@ The name's server id is the Key FQDN minus the first label.
 
 Each server owns its own sub-domain, so many servers can sit behind nginx.
 
+## Cloud issuer DNAME layout
+
+A multi-tenant cloud issuer gives each customer its own `DNAME` target. The customer's `DNAME` MUST point at that per-customer name.
+
+```
+itykeys.shop.example DNAME <customer>.cloud-issuer.example
+```
+
+The left-hand label `itykeys` identifies the issuer in the customer's zone. A user can join more than one cloud issuer under their own domain, see at a glance which `DNAME` belongs to which issuer, and remove one without affecting the others.
+
+```
+itykeys.shop.example DNAME <customer>.cloud-issuer.example
+otherkeys.shop.example DNAME <customer>.other-issuer.example
+```
+
+`<customer>` is derived deterministically from the lowercased customer domain, as a single valid DNS label. A truncated SHA-256 in hex or base32 is one such label. Every issuer stack then agrees on the exact `<customer>` label with no coordination.
+
+A shared target such as `itykeys.cloud-issuer.example` would let Customer B's keys resolve and DNSSEC-validate under Customer A's domain. Each unrelated customer therefore has its own `<customer>` label.
+
+### Multi-zone shards
+
+Numbered pubkey shards sit below `<customer>`:
+
+```
+1.<customer>.cloud-issuer.example
+2.<customer>.cloud-issuer.example
+```
+
+Each shard is one server. `issuer: cloud-issuer.example` and `server_id: 1.<customer>` make the zone `1.<customer>.cloud-issuer.example`. The cert `pubkey` is `<4x8>.1.<customer>`. The Key FQDN is `<4x8>.1.<customer>.cloud-issuer.example`.
+
+`<customer>` does not need its own delegated zone. Delegate `1.<customer>` and `2.<customer>` directly as labels inside `cloud-issuer.example`. `<customer>` then sits in that zone as an empty non-terminal: the name exists because names below it exist, and it holds no records of its own.
+
+A lookup such as `<4x8>.1.itykeys.shop.example` rewrites via the `DNAME` to `<4x8>.1.<customer>.cloud-issuer.example`.
+
+The same customer `DNAME` also works unchanged for a single-zone-per-customer layout. That zone is `<customer>.cloud-issuer.example`, and `<4x8>.itykeys.shop.example` rewrites to `<4x8>.<customer>.cloud-issuer.example`.
+
+Benefits:
+
+1. **One static `DNAME`.** The cloud issuer can add, rotate, or retire numbered shard zones, or change its backend infrastructure, and the customer never has to change their `DNAME`.
+2. **Multiple cloud issuers without collisions.** The left-hand label identifies the issuer, so a user can join more than one cloud issuer under their own domain.
+
+### Single-tenant issuer
+
+Omitting `<customer>`, and pointing the `DNAME` at a shared name such as `itykeys.example.com`, applies to a single-tenant or self-hosted issuer, or to one organisation's own domains that are meant to share keys.
+
+```
+itykeys.shop.example DNAME itykeys.example.com
+1.itykeys.example.com
+2.itykeys.example.com
+```
+
+### Multi-stack customer registration
+
+Design note only. This issuer does not yet implement customer registration.
+
+Keep independent issuer stacks shared-nothing, with no shared filesystem or database. The registration call fans out to every stack, retries a couple of times, and fails asking the user to try again later if any stack is unreachable.
+
+The phone generates the customer token and submits it on registration. Each stack stores only the SHA-256 hash and compares it in constant time. Retries are naturally idempotent: an exact match of `(domain, token_hash)` returns `200 OK`. A different token for an already-registered domain is rejected with `409 Conflict`.
+
 ## Run
 
 ```
@@ -345,7 +404,7 @@ The file is `/opt/data/etc/config.yaml`. `issuer` is required. `nameservers` is 
 | `issuer` | required | Domain in the cert, and the last part of the Key FQDN. There is no built-in domain. |
 | `api` | `api` | Host written into the cert for refresh and revoke. A label with no dot means `<label>.<issuer>`. A dotted name is the full host. A leading `https://` is stripped. A trailing `.<issuer>` is stripped when that leaves a single label. The stored value is that label or the dotted host. An invalid value, including one that ends with a dot, stops start-up (`bad_api`). The message says `api` is not a valid host name. A value that is not a string says `api` must be a string. |
 | `alg` | `ES256` | Algorithm for a cert key this server creates. `ES256` or `ES384`, the same strings as a pubkey TXT. One value for the whole server. Ack, refresh, and holder revoke accept either algorithm from the key's TXT. `POST /v1/sign` does not take this field. |
-| `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. |
+| `server_id` | empty | Name under `issuer`. `iss1` is the zone `iss1.example.com`. Empty means the issuer zone, and `pubkey` is only the 4×8 id. A multi-tenant cloud-issuer shard uses a numbered name under the customer label, such as `1.<customer>`, which is the zone `1.<customer>.cloud-issuer.example`. See Cloud issuer DNAME layout. |
 | `nameservers` | required to create the zone | Host names outside the zone. Lower case only. When the zone file is created, one NS record is written at the apex for each name, and the SOA primary nameserver is the first name. No address records are written for them. A trailing dot is the same full name without the dot. The zone itself, and any name under the zone, are refused. Once the zone file exists, omitting this key does not stop start-up and does not change that file's NS or SOA records. |
 | `min_lifetime` | `60` | Shortest `lifetime`, in seconds. From 1 second to 366 days. |
 | `max_lifetime` | `7776000` (90 days) | Longest `lifetime`, in seconds. From `min_lifetime` to 366 days. |
@@ -388,7 +447,7 @@ These are fixed in code:
 * JSON DoH timeout 10 seconds
 * Refresh path `/v1/refresh`, and no HTTP redirect on that path
 
-Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`. Set `nameservers` to host names outside that zone before the first start.
+Set `issuer` to the domain this server controls. `server_id` may be left out; the zone is then `issuer`. A multi-tenant cloud-issuer shard sets `server_id` to a numbered name under the customer label, such as `1.<customer>`. Set `nameservers` to host names outside that zone before the first start.
 
 Changing `server_id` or `issuer` after the first start needs an empty data volume. The zone file is named from them, and it is kept. The NS records and the SOA primary nameserver are written only when that file is created. A later edit to `nameservers` does not change them.
 
