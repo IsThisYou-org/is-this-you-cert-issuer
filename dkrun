@@ -1,0 +1,12 @@
+#! /bin/sh
+
+addr="192.168.1.143"
+
+docker run -it --read-only \
+	-e SYSLOG_STDOUT=Y \
+	-v /opt/data/is-this-you-cert-issuer:/opt/data/ \
+	-p 127.0.0.8:8080:8080 -p ${addr}:8080:8080 \
+	-p 127.0.0.8:8081:8081 -p ${addr}:8081:8081 \
+	-p 127.0.0.8:53:53/udp -p ${addr}:53:53/udp \
+	-p 127.0.0.8:53:53 -p ${addr}:53:53 \
+	is-this-you-cert-issuer $*
